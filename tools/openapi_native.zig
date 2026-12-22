@@ -4,7 +4,11 @@ const std = @import("std");
 const api = @import("openapi_codegen.zig");
 
 pub const Language = enum { zig, swift, kotlin, cpp };
-pub const Options = struct { external: []const u8 = "", swift_prefix: []const u8 = "" };
+pub const Options = struct {
+    external: []const u8 = "",
+    swift_prefix: []const u8 = "",
+    golden_path: ?[]const u8 = null,
+};
 const File = struct { name: []const u8, contents: []const u8 };
 const Context = struct {
     a: std.mem.Allocator,
@@ -59,7 +63,7 @@ const Context = struct {
                     if (eq(raw, "UInt16") or eq(raw, "UInt32") or eq(raw, "UInt64")) return c.fmt("Model{s}", .{raw});
                     if (swiftManual(raw)) return c.name(raw);
                 }
-                if (eq(raw, "JSONValue")) return if (c.language == .kotlin) "kotlinx.serialization.json.JsonElement" else "nlohmann::json";
+                if (eq(raw, "JSONValue")) return if (c.language == .kotlin) "kotlinx.serialization.json.JsonElement" else "::Partout::Json";
                 const schema = c.doc.schema(raw) orelse return error.UnknownReference;
                 if (schema.enum_values.items.len != 0 or schema.properties.items.len != 0 or schema.variants.items.len != 0) {
                     const n = try c.name(raw);
@@ -95,7 +99,7 @@ const Context = struct {
                 .boolean => if (c.language == .cpp) "bool" else if (c.language == .kotlin) "kotlin.Boolean" else "Bool",
                 .object => return error.UnsupportedObject,
             },
-            .raw_json => return if (c.language == .swift) "JSON" else if (c.language == .kotlin) "kotlinx.serialization.json.JsonElement" else "nlohmann::json",
+            .raw_json => return if (c.language == .swift) "JSON" else if (c.language == .kotlin) "kotlinx.serialization.json.JsonElement" else "::Partout::Json",
             .none => return error.MissingType,
         }
     }
@@ -149,14 +153,14 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, doc: api.Document, language: L
             .kotlin => try files.append(a, .{ .name = try c.fmt("{s}.kt", .{n}), .contents = try kotlin(c, s) }),
             .cpp => {
                 try files.append(a, .{ .name = try c.fmt("{s}.h", .{n}), .contents = try cppHeader(c, s) });
-                if (s.variants.items.len == 0) try files.append(a, .{ .name = try c.fmt("{s}.cpp", .{n}), .contents = try cppSource(c, s) });
+                try files.append(a, .{ .name = try c.fmt("{s}.cc", .{n}), .contents = if (s.variants.items.len == 0) try cppSource(c, s) else try cppUnionSource(c, s) });
             },
             .zig => unreachable,
         }
     }
     if (language == .cpp and options.external.len == 0) {
         try files.append(a, .{ .name = "Helpers.h", .contents = @embedFile("openapi_templates/Helpers.h") });
-        try files.append(a, .{ .name = "Helpers.cpp", .contents = @embedFile("openapi_templates/Helpers.cpp") });
+        try files.append(a, .{ .name = "Helpers.cc", .contents = @embedFile("openapi_templates/Helpers.cc") });
     }
     // Render and check every filename before touching the destination.
     for (files.items, 0..) |f, i| {
@@ -164,11 +168,54 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, doc: api.Document, language: L
             if (std.ascii.eqlIgnoreCase(f.name, previous.name)) return error.FilenameCollision;
         }
     }
+    for (files.items) |*f| {
+        if (language == .cpp and options.external.len != 0) f.contents = try externalCpp(c, f.contents);
+    }
+    if (language == .cpp and options.external.len == 0) {
+        for (files.items) |*f| {
+            f.name = try c.fmt("{s}/{s}", .{ if (std.mem.endsWith(u8, f.name, ".h")) "include/partout/models" else "models", f.name });
+        }
+    }
     const cwd = std.Io.Dir.cwd();
+    // Validate the existing baseline before writing any output.
+    const golden: ?File = if (options.golden_path) |path| .{
+        .name = path,
+        .contents = try renderGolden(a, io, path, language, files.items),
+    } else null;
     try cwd.createDirPath(io, directory);
     for (files.items) |f| {
-        try cwd.writeFile(io, .{ .sub_path = try c.fmt("{s}/{s}", .{ directory, f.name }), .data = if (language == .cpp and options.external.len != 0) try externalCpp(c, f.contents) else f.contents });
+        const path = try c.fmt("{s}/{s}", .{ directory, f.name });
+        try cwd.createDirPath(io, std.fs.path.dirname(path) orelse directory);
+        try cwd.writeFile(io, .{ .sub_path = path, .data = f.contents });
     }
+    if (golden) |file| {
+        try cwd.writeFile(io, .{ .sub_path = file.name, .data = file.contents });
+    }
+}
+
+fn renderGolden(a: std.mem.Allocator, io: std.Io, path: []const u8, language: Language, files: []File) ![]const u8 {
+    const contents = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 * 1024 * 1024));
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, contents, .{});
+    var root = parsed.value;
+    if (root != .object) return error.InvalidGoldenManifest;
+    const previous = root.object.get(@tagName(language)) orelse return error.MissingGoldenLanguage;
+    if (previous != .object) return error.InvalidGoldenManifest;
+
+    std.mem.sort(File, files, {}, struct {
+        fn lessThan(_: void, lhs: File, rhs: File) bool {
+            return std.mem.lessThan(u8, lhs.name, rhs.name);
+        }
+    }.lessThan);
+    var hashes: std.json.ObjectMap = .{};
+    for (files) |file| {
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(file.contents, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        try hashes.put(a, file.name, .{ .string = try a.dupe(u8, &hex) });
+    }
+    try root.object.put(a, @tagName(language), .{ .object = hashes });
+    const json = try std.json.Stringify.valueAlloc(a, root, .{ .whitespace = .indent_2 });
+    return std.fmt.allocPrint(a, "{s}\n", .{json});
 }
 
 fn swift(c: Context, s: api.Schema) ![]const u8 {
@@ -361,7 +408,14 @@ fn propertyType(c: Context, p: api.Property) ![]const u8 {
 
 fn template(c: Context, raw: []const u8, n: []const u8) ![]const u8 {
     const named = try replace(c.a, raw, "@NAME@", n);
-    return replace(c.a, named, "Partout::Models", c.package);
+    var result = try replace(c.a, named, "Partout::Models", c.package);
+    result = try replace(c.a, result, "@EXPORT@", if (c.options.external.len == 0) "PARTOUT_API " else "");
+    return replace(c.a, result, "@JSON_TYPE@", "::Partout::Json");
+}
+
+fn cppModelInclude(c: Context, name: []const u8) ![]const u8 {
+    if (c.options.external.len == 0 or c.external(name)) return c.fmt("#include <partout/models/{s}.h>", .{name});
+    return c.fmt("#include \"{s}.h\"", .{name});
 }
 
 fn cppHeader(c: Context, s: api.Schema) ![]const u8 {
@@ -372,6 +426,7 @@ fn cppHeader(c: Context, s: api.Schema) ![]const u8 {
     const is_enum = s.enum_values.items.len != 0;
     try w.writeAll(@embedFile("openapi_templates/cpp-banner.txt"));
     try w.print("/*\n * {s}.h\n *\n *{s}{s}\n */\n\n#ifndef {s}_H_\n#define {s}_H_\n\n", .{ n, if (s.description.len != 0) " " else "", try html(c, s.description), n, n });
+    try w.writeAll("#include <partout/models/Helpers.h>\n");
     var imports: std.ArrayList([]const u8) = .empty;
     if (!is_enum) for (s.properties.items) |p| {
         if (p.map_value) |map_value| {
@@ -380,18 +435,14 @@ fn cppHeader(c: Context, s: api.Schema) ![]const u8 {
             try cppImports(c, map_value, &imports);
         } else try cppImports(c, p.spec, &imports);
     };
-    // PARITY: old HashSet iteration order. Replace with lexical imports after parity.
-    var capacity: u32 = 16;
-    while (imports.items.len > capacity * 3 / 4) capacity *= 2;
-    std.mem.sort([]const u8, imports.items, capacity, importLess);
     for (imports.items) |imp| try w.print("{s}\n", .{imp});
-    try w.writeAll("#include \"../json.h\"\n");
+    if (is_enum and !eq(s.typ orelse "", "integer")) try w.writeAll("#include <string>\n");
     var optional = false;
     for (s.properties.items) |p| {
         if (!required(s, p.name)) optional = true;
     }
     if (optional) try w.writeAll("#include <optional>\n");
-    try w.print("\nnamespace {s}\n{{\n\nstruct  {s}\n{{\n\n", .{ c.package, n });
+    try w.print("\nnamespace {s}\n{{\n\nstruct  {s} final\n{{\n\n", .{ c.package, n });
     if (is_enum) {
         try w.writeAll(try template(c, @embedFile("openapi_templates/cpp-enum-prefix.txt"), n));
         for (s.enum_names.items, 0..) |en, i| try w.print("        {s}{s}\n", .{ en, if (i + 1 == s.enum_names.items.len) "" else "," });
@@ -410,20 +461,12 @@ fn cppHeader(c: Context, s: api.Schema) ![]const u8 {
         }
         try w.writeByte('\n');
     }
+    if (is_enum and !eq(s.typ orelse "", "integer"))
+        try w.writeAll(try template(c, "    // Canonical schema token, independent of the JSON representation.\n    @EXPORT@std::string ToString() const;\n    @EXPORT@static @NAME@ FromString(const std::string& token);\n\n", n));
     try w.writeAll(try template(c, @embedFile("openapi_templates/cpp-header-tail.txt"), n));
     return cppWhitespace(c, out.written());
 }
 
-fn javaHash(raw: []const u8) u32 {
-    var h: u32 = 0;
-    for (raw) |ch| h = h *% 31 +% ch;
-    return h ^ (h >> 16);
-}
-fn importLess(capacity: u32, a: []const u8, b: []const u8) bool {
-    const ah = javaHash(a) & (capacity - 1);
-    const bh = javaHash(b) & (capacity - 1);
-    return if (ah == bh) less({}, a, b) else ah < bh;
-}
 fn cppImports(c: Context, spec: api.TypeSpec, imports: *std.ArrayList([]const u8)) anyerror!void {
     switch (spec) {
         .array => |child| {
@@ -432,17 +475,14 @@ fn cppImports(c: Context, spec: api.TypeSpec, imports: *std.ArrayList([]const u8
         },
         else => {
             if (spec == .ref and c.external(spec.ref)) {
-                try appendUnique(c.a, imports, try c.fmt("#include \"{s}.h\"", .{spec.ref}));
+                try appendUnique(c.a, imports, try cppModelInclude(c, spec.ref));
                 return;
             }
             const t = try c.typ(spec, null, false);
             if (eq(t, "std::string")) {
                 try appendUnique(c.a, imports, "#include <string>");
-            } else if (eq(t, "nlohmann::json")) {
-                // PARITY: the legacy pipeline emits a duplicate JSON include.
-                try appendUnique(c.a, imports, "#include <nlohmann/json.hpp>");
             } else if (std.mem.startsWith(u8, t, c.package)) {
-                try appendUnique(c.a, imports, try c.fmt("#include \"{s}.h\"", .{t[c.package.len + 2 ..]}));
+                try appendUnique(c.a, imports, try cppModelInclude(c, t[c.package.len + 2 ..]));
             }
         },
     }
@@ -456,15 +496,26 @@ fn cppSource(c: Context, s: api.Schema) ![]const u8 {
     const numeric = eq(s.typ orelse "", "integer");
     try w.writeAll(@embedFile("openapi_templates/cpp-banner.txt"));
     try w.writeByte('\n');
+    try w.print("{s}\n#include <partout/JsonCodec.h>\n", .{try cppModelInclude(c, n)});
     try w.writeAll(try template(c, @embedFile("openapi_templates/cpp-source-prefix.txt"), n));
+    var has_validation = is_enum;
+    for (s.properties.items) |p| {
+        if (p.spec == .array and (p.unique or try cppValidatesElements(c, p))) has_validation = true;
+    }
+    if (has_validation) {
+        try w.print("bool {s}::Validate(std::stringstream& msg, const std::string& path_prefix) const\n{{\n    bool success = true;\n    const std::string model_path = path_prefix.empty() ? \"{s}\" : path_prefix;\n", .{ n, n });
+    } else {
+        try w.print("bool {s}::Validate(std::stringstream&, const std::string&) const\n{{\n", .{n});
+    }
     if (is_enum) {
-        try w.print("\n    if (value == {s}::e{s}::INVALID_VALUE_OPENAPI_GENERATED)\n    {{\n        success = false;\n        msg << _pathPrefix << \": has no value;\";\n    }}\n", .{ n, n });
+        try w.print("\n    if (value == {s}::e{s}::INVALID_VALUE_OPENAPI_GENERATED)\n    {{\n        success = false;\n        msg << model_path << \": has no value;\";\n    }}\n", .{ n, n });
     } else {
         for (s.properties.items) |p| {
             if (p.spec == .array) try cppArrayValidation(c, s, p, w);
         }
     }
-    try w.print("\n    return success;\n}}\n\nbool {s}::operator==(const {s}& other) const\n{{\n    return\n", .{ n, n });
+    try w.writeAll(if (has_validation) "\n    return success;\n" else "    return true;\n");
+    try w.print("}}\n\nbool {s}::operator==(const {s}& other) const\n{{\n    return\n", .{ n, n });
     if (is_enum) {
         try w.writeAll("    value == other.value\n    ;\n");
     } else {
@@ -477,35 +528,47 @@ fn cppSource(c: Context, s: api.Schema) ![]const u8 {
         if (s.properties.items.len == 0) try w.writeAll("true");
         try w.writeAll(";\n");
     }
-    try w.print("}}\n\nbool {s}::operator!=(const {s}& other) const\n{{\n    return !(*this == other);\n}}\n\nvoid to_json(nlohmann::json& j, const {s}& o)\n{{\n", .{ n, n, n });
+    try w.print("}}\n\nbool {s}::operator!=(const {s}& other) const\n{{\n    return !(*this == other);\n}}\n", .{ n, n });
+    if (is_enum and !numeric) {
+        try w.print("\nstd::string {s}::ToString() const {{\n    switch (value) {{\n", .{n});
+        for (s.enum_values.items, 0..) |v, i|
+            try w.print("        case {s}::{s}: return {s};\n", .{ n, s.enum_names.items[i], try literal(c, v, false) });
+        try w.writeAll("        default: throw std::invalid_argument(\"Invalid string enum value\");\n    }\n}\n");
+        try w.print("\n{s} {s}::FromString(const std::string& token) {{\n", .{ n, n });
+        for (s.enum_values.items, 0..) |v, i|
+            try w.print("    if (token == {s}) return {{ {s}::{s} }};\n", .{ try literal(c, v, false), n, s.enum_names.items[i] });
+        try w.writeAll("    throw std::invalid_argument(\"Invalid string enum token\");\n}\n");
+    }
+
+    try w.print("\nvoid to_json(nlohmann::json& j, const {s}& o)\n{{\n", .{n});
     for (s.properties.items) |p| {
         if (p.constant) |constant| try w.print("    if (o.{s} != {s}) throw std::invalid_argument(\"Invalid constant field {s} in {s}\");\n", .{ try field(c, p.name), try literal(c, constant, false), p.name, n });
     }
-    try w.writeAll("    j = nlohmann::json::object();\n");
+    try w.writeAll("    ::Partout::JsonCodec::Object(j);\n");
     if (is_enum) {
-        try w.print("\n    switch (o.value)\n    {{\n    case {s}::e{s}::INVALID_VALUE_OPENAPI_GENERATED:\n        j = {s};\n        break;\n", .{ n, n, if (numeric) "0" else "\"INVALID_VALUE_OPENAPI_GENERATED\"" });
-        for (s.enum_values.items, 0..) |v, i| try w.print("    case {s}::e{s}::{s}:\n        j = {s};\n        break;\n", .{ n, n, s.enum_names.items[i], try literal(c, v, numeric) });
+        try w.print("\n    switch (o.value)\n    {{\n    case {s}::e{s}::INVALID_VALUE_OPENAPI_GENERATED:\n        ::Partout::JsonCodec::Write(j, {s});\n        break;\n", .{ n, n, if (numeric) "0" else "\"INVALID_VALUE_OPENAPI_GENERATED\"" });
+        for (s.enum_values.items, 0..) |v, i| try w.print("    case {s}::e{s}::{s}:\n        ::Partout::JsonCodec::Write(j, {s});\n        break;\n", .{ n, n, s.enum_names.items[i], try literal(c, v, numeric) });
         try w.writeAll("    }\n");
     } else {
         for (s.properties.items) |p| {
             const f = try field(c, p.name);
             if (required(s, p.name)) {
-                try w.print("\n        j[\"{s}\"] = o.{s};\n", .{ p.name, f });
+                try w.print("\n        ::Partout::JsonCodec::WriteField(j, \"{s}\", o.{s});\n", .{ p.name, f });
             } else {
-                try w.print("    if (o.{s}.has_value())\n        j[\"{s}\"] = o.{s}.value();\n", .{ f, p.name, f });
+                try w.print("    if (o.{s}.has_value())\n        ::Partout::JsonCodec::WriteField(j, \"{s}\", o.{s}.value());\n", .{ f, p.name, f });
             }
         }
         try w.writeByte('\n');
     }
     try w.print("}}\n\nvoid from_json(const nlohmann::json& j, {s}& o)\n{{\n", .{n});
     // PARITY: the legacy postprocessor did not add object checks to inline models.
-    if (!is_enum and !s.inline_model) try w.print("    if (!j.is_object()) throw std::invalid_argument(\"Expected {s} object\");\n", .{n});
+    if (!is_enum and !s.inline_model) try w.print("    ::Partout::JsonCodec::RequireObject(j, \"{s}\");\n", .{n});
     for (s.properties.items) |p| {
-        if (p.constant) |constant| try w.print("    if (j.at(\"{s}\") != {s}) throw std::invalid_argument(\"Invalid constant field {s} in {s}\");\n", .{ p.name, try literal(c, constant, false), p.name, n });
+        if (p.constant) |constant| try w.print("    ::Partout::JsonCodec::RequireConstant(j, \"{s}\", {s});\n", .{ p.name, try literal(c, constant, false) });
     }
     try w.print("    {s} parsed{{}};\n", .{n});
     if (is_enum) {
-        try w.writeAll(if (numeric) "\n    int32_t s;\n    ReadJsonValue(j, s);\n" else "\n    auto s = j.get<std::string>();\n");
+        try w.writeAll(if (numeric) "\n    int32_t s;\n    ::Partout::JsonCodec::Read(j, s);\n" else "\n    std::string s;\n    ::Partout::JsonCodec::Read(j, s);\n");
         for (s.enum_values.items, 0..) |v, i| {
             try w.print("    {s}if(s == {s}) {{\n        parsed.value = {s}::e{s}::{s};\n    }}", .{ if (i == 0) "" else "else ", try literal(c, v, numeric), n, n, s.enum_names.items[i] });
             if (i + 1 != s.enum_values.items.len) try w.writeByte('\n');
@@ -515,15 +578,11 @@ fn cppSource(c: Context, s: api.Schema) ![]const u8 {
         for (s.properties.items) |p| {
             const f = try field(c, p.name);
             if (required(s, p.name)) {
-                try w.print("    ReadJsonValue(j.at(\"{s}\"), parsed.{s});\n\n", .{ p.name, f });
+                try w.print("    ::Partout::JsonCodec::Read(::Partout::JsonCodec::RequiredField(j, \"{s}\"), parsed.{s});\n\n", .{ p.name, f });
             } else {
                 const t = try propertyType(c, p);
-                if (eq(t, "nlohmann::json")) {
-                    try w.print("\n    if (j.find(\"{s}\") != j.end()) {{\n", .{p.name});
-                } else {
-                    try w.print("\n    if (j.find(\"{s}\") != j.end() && !j.at(\"{s}\").is_null()) {{\n", .{ p.name, p.name });
-                }
-                try w.print("        {s} temporary_{s};\n        ReadJsonValue(j.at(\"{s}\"), temporary_{s});\n        parsed.{s} = std::move(temporary_{s});\n    }}\n", .{ t, f, p.name, f, f, f });
+                try w.print("\n    if (const auto *value = ::Partout::JsonCodec::OptionalField(j, \"{s}\", {s})) {{\n", .{ p.name, if (eq(t, "::Partout::Json")) "true" else "false" });
+                try w.print("        {s} temporary_{s};\n        ::Partout::JsonCodec::Read(*value, temporary_{s});\n        parsed.{s} = std::move(temporary_{s});\n    }}\n", .{ t, f, f, f, f });
             }
         }
         try w.writeByte('\n');
@@ -532,30 +591,37 @@ fn cppSource(c: Context, s: api.Schema) ![]const u8 {
     return cppWhitespace(c, out.written());
 }
 
+fn cppValidatesElements(c: Context, p: api.Property) !bool {
+    const element = try c.typ(p.spec.array.*, null, false);
+    return std.mem.startsWith(u8, element, c.package);
+}
+
 fn cppArrayValidation(c: Context, s: api.Schema, p: api.Property, w: *std.Io.Writer) !void {
+    const validates_elements = try cppValidatesElements(c, p);
+    if (!p.unique and !validates_elements) return;
     const f = try field(c, p.name);
-    const t = try propertyType(c, p);
-    const child = p.spec.array.*;
-    const element = try c.typ(child, null, false);
     if (required(s, p.name)) {
-        try w.print("\n    /* {s} */ {{\n        const {s}& value = {s};\n", .{ f, t, f });
+        try w.writeAll("\n    {\n");
+        try w.print("        const auto& items = this->{s};\n", .{f});
     } else {
-        try w.print("\n    if ({s}.has_value())\n    {{\n        const {s}& value = {s}.value();\n", .{ f, t, f });
+        try w.print("\n    if (this->{s}.has_value()) {{\n        const auto& items = this->{s}.value();\n", .{ f, f });
     }
-    try w.print("        const std::string currentValuePath = _pathPrefix + \".{s}\";\n\n", .{f});
-    if (p.unique) try w.writeAll("        if (!Partout::Helpers::hasOnlyUniqueItems(value))\n        {\n            success = false;\n            msg << currentValuePath << \": may not contain the same item more than once;\";\n        }\n");
-    try w.print("        {{ // Recursive validation of array elements\n            const std::string oldValuePath = currentValuePath;\n            int i = 0;\n            for (const {s}& value : value)\n            {{\n                const std::string currentValuePath = oldValuePath + \"[\" + std::to_string(i) + \"]\";\n\n", .{element});
-    if (std.mem.startsWith(u8, element, c.package)) {
+    try w.print("        const std::string field_path = model_path + \".{s}\";\n", .{f});
+    if (p.unique) try w.writeAll("        if (!Partout::Helpers::hasOnlyUniqueItems(items)) {\n            success = false;\n            msg << field_path << \": may not contain the same item more than once;\";\n        }\n");
+    if (validates_elements) {
+        const child = p.spec.array.*;
         const ref = if (child == .ref) c.doc.schema(child.ref) else null;
+        // Preserve existing diagnostic paths for model arrays.
         const suffix = if (ref) |r| if (r.enum_values.items.len != 0) "" else try c.fmt(" + \".{s}\"", .{f}) else "";
-        // PARITY: legacy validation omits scalar models and repeats array field paths.
-        try w.print("        success = ValidateModel(value, msg, currentValuePath{s}) && success;\n\n", .{suffix});
+        try w.writeAll("        std::size_t index = 0;\n        for (const auto& item : items) {\n            const std::string item_path = field_path + \"[\" + std::to_string(index) + \"]\";\n");
+        try w.print("            success = ValidateModel(item, msg, item_path{s}) && success;\n", .{suffix});
+        try w.writeAll("            ++index;\n        }\n");
     }
-    try w.writeAll("                i++;\n            }\n        }\n\n    }\n");
+    try w.writeAll("    }\n");
 }
 
 fn cppWhitespace(c: Context, source: []const u8) ![]const u8 {
-    var result = try replace(c.a, source, "#include <nlohmann/json.hpp>", "#include \"../json.h\"");
+    var result = source;
     while (std.mem.indexOf(u8, result, "\n\n\n") != null) result = try replace(c.a, result, "\n\n\n", "\n\n");
     return result;
 }
@@ -564,7 +630,6 @@ fn cppUnion(c: Context, s: api.Schema) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(c.a);
     const w = &out.writer;
     const n = try c.name(s.name);
-    const discriminator = s.discriminator_property orelse return error.MissingDiscriminator;
     const variants = try c.a.dupe(api.Variant, s.variants.items);
     std.mem.sort(api.Variant, variants, {}, struct {
         fn lessVariant(_: void, a: api.Variant, b: api.Variant) bool {
@@ -589,28 +654,39 @@ fn cppUnion(c: Context, s: api.Schema) ![]const u8 {
             }
         }
         if (has_array) try w.writeAll("#include <vector>\n");
-        std.mem.sort([]const u8, dependencies.items, {}, less);
-        for (dependencies.items) |dep| try w.print("#include \"{s}.h\"\n", .{dep});
-    } else for (variants) |v| try w.print("#include \"{s}.h\"\n", .{try c.name(v.schema)});
+        for (dependencies.items) |dep| try w.print("{s}\n", .{try cppModelInclude(c, dep)});
+    } else for (variants) |v| try w.print("{s}\n", .{try cppModelInclude(c, try c.name(v.schema))});
     // PARITY: httplib leaked imports from the last discriminator child into its parent.
     if (variants.len != 0 and c.options.external.len == 0) {
         const last = c.doc.schema(variants[variants.len - 1].schema) orelse return error.UnknownReference;
         for (last.properties.items) |p| {
             if (p.spec != .ref) continue;
             const ref = c.doc.schema(p.spec.ref) orelse return error.UnknownReference;
-            if (ref.properties.items.len != 0) try w.print("#include \"{s}.h\"\n", .{try c.name(ref.name)});
+            if (ref.properties.items.len != 0) try w.print("{s}\n", .{try cppModelInclude(c, try c.name(ref.name))});
         }
     }
     try w.print("\nnamespace {s} {{\n\n// oneOf schema - type alias for std::variant\nusing {s} = std::variant<\n", .{ c.package, n });
     for (variants, 0..) |v, i| try w.print("    {s}{s}\n", .{ try c.name(v.schema), if (i + 1 == variants.len) ">;" else "," });
-    try w.print("\n// JSON serialization functions (inline for header-only)\ninline void from_json(const nlohmann::json& j, {s}& obj) {{\n    if (!j.contains(\"{s}\")) {{\n        throw nlohmann::json::type_error::create(302, \"Discriminator property '{s}' not found in JSON\", &j);\n    }}\n    std::string discriminatorValue = j[\"{s}\"].get<std::string>();\n", .{ n, discriminator, discriminator, discriminator });
+    try w.print("\nvoid from_json(const nlohmann::json& j, {s}& obj);\nvoid to_json(nlohmann::json& j, const {s}& obj);\n\n}} // namespace {s}\n\n", .{ n, n, c.package });
+    return out.toOwnedSlice();
+}
+
+fn cppUnionSource(c: Context, s: api.Schema) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(c.a);
+    const w = &out.writer;
+    const n = try c.name(s.name);
+    const discriminator = s.discriminator_property orelse return error.MissingDiscriminator;
+    const variants = try c.a.dupe(api.Variant, s.variants.items);
     std.mem.sort(api.Variant, variants, {}, struct {
         fn lessVariant(_: void, a: api.Variant, b: api.Variant) bool {
             return less({}, a.raw, b.raw);
         }
     }.lessVariant);
-    for (variants) |v| try w.print("    if (discriminatorValue == {s}) {{\n        obj = j.get<{s}>();\n        return;\n    }}\n", .{ try literal(c, v.raw, false), try c.name(v.schema) });
-    try w.print("    throw nlohmann::json::type_error::create(302, \"Unknown discriminator value: \" + discriminatorValue, &j);\n}}\n\ninline void to_json(nlohmann::json& j, const {s}& obj)\n{{\n    std::visit([&j](const auto& val) {{ j = nlohmann::json(val); }}, obj);\n}}\n\n}} // namespace {s}\n\n", .{ n, c.package });
+    try w.writeAll(@embedFile("openapi_templates/cpp-banner.txt"));
+    try w.print("\n{s}\n#include <partout/JsonCodec.h>\n\nnamespace {s} {{\n\n", .{ try cppModelInclude(c, n), c.package });
+    try w.print("void from_json(const nlohmann::json& j, {s}& obj) {{\n    const auto discriminator_value = ::Partout::JsonCodec::Discriminator(j, \"{s}\");\n", .{ n, discriminator });
+    for (variants) |v| try w.print("    if (discriminator_value == {s}) {{\n        {s} parsed{{}};\n        ::Partout::JsonCodec::Read(j, parsed);\n        obj = std::move(parsed);\n        return;\n    }}\n", .{ try literal(c, v.raw, false), try c.name(v.schema) });
+    try w.print("    ::Partout::JsonCodec::UnknownDiscriminator(j, discriminator_value);\n}}\n\nvoid to_json(nlohmann::json& j, const {s}& obj) {{\n    std::visit([&j](const auto& value) {{ ::Partout::JsonCodec::Write(j, value); }}, obj);\n}}\n\n}} // namespace {s}\n", .{ n, c.package });
     return out.toOwnedSlice();
 }
 
@@ -775,13 +851,6 @@ fn swiftPrefixedBody(c: Context, s: api.Schema, n: []const u8, w: *std.Io.Writer
 }
 
 fn externalCpp(c: Context, source: []const u8) ![]const u8 {
-    var result = try replace(c.a, source, "#include \"../json.h\"", "#include <partout/json.h>");
-    result = try replace(c.a, result, "#include \"Helpers.h\"", "#include <partout/models/Helpers.h>");
-    var names = std.mem.splitScalar(u8, c.options.external, ',');
-    while (names.next()) |raw| {
-        const n = std.mem.trim(u8, raw, " ");
-        result = try replace(c.a, result, try c.fmt("#include \"{s}.h\"", .{n}), try c.fmt("#include <partout/models/{s}.h>", .{n}));
-    }
-    result = try replace(c.a, result, "ReadJsonValue(", "Partout::Models::ReadJsonValue(");
+    const result = try replace(c.a, source, "ReadJsonValue(", "Partout::Models::ReadJsonValue(");
     return replace(c.a, result, "ValidateModel(", "Partout::Models::ValidateModel(");
 }

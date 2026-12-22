@@ -1,6 +1,5 @@
 LIBRARY wg-go.dll
 EXPORTS
-wgSetLogger
 wgTurnOn
 wgGetSocketV4
 wgGetSocketV6
@@ -12,7 +11,3 @@ wgBumpSocketsAndWait
 wgDisableSomeRoamingForBrokenMobileSemantics
 wgSendKeepalives
 wgVersion
-wgTurnOnWithPassiveIO
-wgTurnOffWithPassiveIO
-wgSetEndpointsWithPassiveIO
-wgCompleteIO

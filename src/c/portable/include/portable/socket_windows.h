@@ -12,6 +12,7 @@ struct __pp_socket_struct {
     bool unconnected;
     bool dual_stack;
     pp_fd handle;
+    long event_mask;
 };
 
 typedef int os_socklen_t;
@@ -21,18 +22,17 @@ static inline int pp_socket_last_error(void) {
 }
 
 static inline void local_print_error(const char *msg) {
-    pp_clog_v(PPLogLevelFault, "%s failed with error %d", msg, WSAGetLastError());
+    const int error = WSAGetLastError();
+    pp_clog_v(PPLogLevelFault, "%s failed with error %d", msg, error);
+    WSASetLastError(error);
 }
 
 static inline bool local_platform_init(void) {
-    static int wsa_initialized = 0;
-    if (!wsa_initialized) {
-        WSADATA wsa;
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-            local_print_error("WSAStartup()");
-            return false;
-        }
-        wsa_initialized = 1;
+    const int status = pp_io_init();
+    if (status != 0) {
+        WSASetLastError(status);
+        local_print_error("WSAStartup()");
+        return false;
     }
     return true;
 }
@@ -74,7 +74,11 @@ static inline bool local_is_connect_pending(void) {
 }
 
 static inline int local_close_fd(pp_socket_fd fd) {
-    return closesocket(fd);
+    /* Preserve connect errors for the caller of pp_socket_open. */
+    const int error = WSAGetLastError();
+    const int result = closesocket(fd);
+    if (!result) WSASetLastError(error);
+    return result;
 }
 
 static inline int local_recv_fd(pp_socket_fd fd, void *dst, size_t dst_len) {
@@ -83,11 +87,6 @@ static inline int local_recv_fd(pp_socket_fd fd, void *dst, size_t dst_len) {
 
 static inline int local_send_fd(pp_socket_fd fd, const void *src, size_t src_len) {
     return (int)send(fd, src, (int)src_len, 0);
-}
-
-static inline int local_select_nfds(pp_socket_fd fd) {
-    (void)fd;
-    return 0;
 }
 
 static inline bool local_init_socket(pp_socket sock) {
@@ -106,6 +105,7 @@ static inline bool local_init_socket(pp_socket sock) {
         sock->handle = WSA_INVALID_EVENT;
         return false;
     }
+    sock->event_mask = FD_READ | FD_WRITE | FD_CLOSE;
     return true;
 }
 
@@ -139,3 +139,32 @@ int pp_socket_set_nonblocking(pp_socket_fd fd) {
     return 0;
 }
 
+bool pp_socket_set_event_mask(pp_socket sock, bool read, bool write) {
+    if (!local_is_valid_socket(sock)) {
+        local_set_not_socket_error();
+        return false;
+    }
+    long events = (read || write) ? FD_CLOSE : 0;
+    if (read) events |= FD_READ;
+    if (write) events |= FD_WRITE;
+    if (events == sock->event_mask) return true;
+    if (WSAEventSelect(sock->fd, sock->handle, events) == SOCKET_ERROR) {
+        local_print_error("WSAEventSelect()");
+        return false;
+    }
+    sock->event_mask = events;
+    return true;
+}
+
+bool pp_socket_reset_events(pp_socket sock) {
+    if (!local_is_valid_socket(sock)) {
+        local_set_not_socket_error();
+        return false;
+    }
+    WSANETWORKEVENTS events;
+    if (WSAEnumNetworkEvents(sock->fd, sock->handle, &events) == SOCKET_ERROR) {
+        local_print_error("WSAEnumNetworkEvents()");
+        return false;
+    }
+    return true;
+}

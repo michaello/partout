@@ -10,15 +10,15 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = {
-    'swift': ROOT / 'cross/apple/Sources/PartoutCore/OpenAPI/Codegen',
-    'kotlin': ROOT / 'cross/android/src/io/partout/models',
-    'cpp': ROOT / 'cross/cpp/models',
+    'swift': ROOT / 'runtimes/apple/Sources/PartoutCore/OpenAPI/Codegen',
+    'kotlin': ROOT / 'runtimes/android/src/io/partout/models',
+    'cpp': ROOT / 'runtimes/cpp',
 }
 
 
 def snapshot(directory):
-    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted(directory.iterdir()) if p.is_file()}
+    return {p.relative_to(directory).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(directory.rglob('*')) if p.is_file()}
 
 
 def run(*args, **kwargs):
@@ -48,9 +48,27 @@ def main():
             # A different working directory, locale, timezone and output path must not matter.
             run(str(binary), str(schema_file), str(second), '--language', language,
                 cwd=ROOT, env={**os.environ, 'TZ': 'Pacific/Honolulu', 'LC_ALL': 'C'})
+            if language == 'kotlin':
+                for source in first.glob('*.kt'):
+                    assert '#include' not in source.read_text(), source
+            if language == 'cpp':
+                for source in first.rglob('*'):
+                    if source.suffix not in ('.h', '.cc'):
+                        continue
+                    includes = [line for line in source.read_text().splitlines() if line.startswith('#include ')]
+                    assert all('"' not in line for line in includes), source
+                    if source.suffix == '.h' and source.name != 'Helpers.h':
+                        assert includes[0] == '#include <partout/models/Helpers.h>', source
+                        assert includes.count('#include <partout/models/Helpers.h>') == 1, source
+                        assert '#include <partout/Json.h>' not in includes, source
+                        assert '#include <partout/Export.h>' not in includes, source
             actual = snapshot(first)
             assert actual == snapshot(second), f'{language}: nondeterministic output'
-            assert actual == snapshot(models), f'{language}: checked-in model drift'
+            expected = snapshot(models)
+            if language == 'cpp':
+                expected = {name: digest for name, digest in expected.items()
+                            if name.startswith(('models/', 'include/partout/models/'))}
+            assert actual == expected, f'{language}: checked-in model drift'
             assert actual == golden[language], f'{language}: golden compatibility drift'
             print(f'{language}: {len(actual)} files match byte for byte', flush=True)
 
@@ -61,8 +79,22 @@ def main():
             mutated = tmp / (language + '-mutated')
             run(str(binary), str(schema_file), str(mutated), '--language', language, cwd=tmp)
             extension = {'swift': 'swift', 'kotlin': 'kt', 'cpp': 'h'}[language]
-            assert 'regressionProbe' in (mutated / ('ABIEnvelope.' + extension)).read_text()
+            assert 'regressionProbe' in (mutated / ('include/partout/models/ABIEnvelope.h' if language == 'cpp' else 'ABIEnvelope.' + extension)).read_text()
             assert snapshot(mutated) != actual
+            manifest = tmp / 'golden.json'
+            manifest.write_text(json.dumps(golden), encoding='utf-8')
+            run(str(binary), str(schema_file), str(mutated), '--language', language,
+                '--update-golden', str(manifest), cwd=tmp)
+            updated = json.loads(manifest.read_text())
+            assert updated[language] == snapshot(mutated), 'golden does not hash rendered output'
+            for other in MODELS:
+                if other != language:
+                    assert updated[other] == golden[other], 'unselected golden changed'
+            before = manifest.read_bytes()
+            assert b'\r' not in before and before.endswith(b'\n')
+            run(str(binary), str(schema_file), str(mutated), '--language', language,
+                '--update-golden', str(manifest), cwd=tmp)
+            assert manifest.read_bytes() == before, 'golden update is not repeatable'
             schema_file.write_text(schema)
 
             # Reordering schema declarations must not change files or their contents.
@@ -104,14 +136,30 @@ def main():
             run(*command, cwd=tmp)
             models = target / 'src/main/kotlin/io/partout/models' if language == 'kotlin' else target
             assert snapshot(models) == golden[language]
-            (models / 'stale-file').write_text('stale')
+            (models / ('models/stale-file' if language == 'cpp' else 'stale-file')).write_text('stale')
             run(*command, cwd=tmp)
             assert snapshot(models) == golden[language], 'stale generated file survived'
+            manifest = tmp / 'wrapper-golden.json'
+            baseline = {key: {'stale-file': 'old-hash'} for key in MODELS}
+            manifest.write_text(json.dumps(baseline), encoding='utf-8')
+            run(*command, cwd=tmp)
+            assert json.loads(manifest.read_text()) == baseline, 'implicit golden update'
+            command += ['--update-golden', str(manifest)]
+            run(*command, cwd=tmp)
+            baseline[language] = golden[language]
+            assert json.loads(manifest.read_text()) == baseline, 'wrapper golden update differs'
+            before = manifest.read_bytes()
             schema_file.write_text(schema.replace('          type: boolean', '          type: imaginary', 1))
             failed = subprocess.run(command, cwd=tmp, capture_output=True)
             assert failed.returncode != 0
             assert snapshot(models) == golden[language], 'wrapper lost last good models'
+            assert manifest.read_bytes() == before, 'failed wrapper changed golden'
             schema_file.write_text(schema)
+            manifest.write_text('invalid JSON', encoding='utf-8')
+            failed = subprocess.run(command, cwd=tmp, capture_output=True)
+            assert failed.returncode != 0
+            assert manifest.read_text() == 'invalid JSON'
+            assert snapshot(models) == golden[language], 'invalid manifest changed models'
     print('Parity, repeatability, schema sensitivity and failure safety passed.', flush=True)
 
 

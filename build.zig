@@ -85,7 +85,6 @@ const BuildConfig = struct {
     libc_installation: ?std.zig.LibCInstallation,
     apple_sdk_path: ?[]const u8,
     vendors: Vendors,
-    windows: bool,
     openvpn: bool,
     wireguard: bool,
     options: *std.Build.Step.Options,
@@ -162,13 +161,6 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption(bool, "openvpn", use_openvpn);
     build_options.addOption(bool, "wireguard", use_wireguard);
-    const windows_path = pathOption(b, "windows-lib", "MSVC-built static Windows backend library.", false);
-    const use_windows = b.option(bool, "windows", "Enable the Windows backend (Windows MSVC only).") orelse (windows_path != null);
-    if (!use_windows and windows_path != null)
-        std.debug.panic("-Dwindows-lib cannot be combined with -Dwindows=false", .{});
-    if (use_windows and (target.result.os.tag != .windows or target.result.abi != .msvc))
-        std.debug.panic("The Windows backend requires a Windows MSVC target", .{});
-    build_options.addOption(bool, "windows", use_windows);
 
     const libc_file = pathOption(b, "libc-file", "Path to the target libc installation file.", false);
     const config = BuildConfig{
@@ -178,7 +170,6 @@ pub fn build(b: *std.Build) void {
         .libc_installation = parseLibCInstallation(b, target, libc_file),
         .apple_sdk_path = apple_sdk_path,
         .vendors = vendors,
-        .windows = use_windows,
         .openvpn = use_openvpn,
         .wireguard = use_wireguard,
         .options = build_options,
@@ -201,32 +192,17 @@ pub fn build(b: *std.Build) void {
     const test_source_module = createPartoutModule(b, config, c_bindings, "src/testing.zig", false);
     const test_module = createPartoutModule(b, config, c_bindings, "tests/all.zig", true);
     if (target.result.os.tag != .windows) {
-        test_module.addIncludePath(b.path("cross/posix/include"));
-        addCSourceFiles(test_module, &.{"cross/posix/tun.c"});
+        test_module.addIncludePath(b.path("runtimes/include"));
+        addCSourceFiles(test_module, &.{"runtimes/posix/platform.c"});
     }
     test_module.addImport("source", test_source_module);
 
     const unit_tests = b.addTest(.{
         .root_module = test_module,
+        .filters = b.option([]const []const u8, "test-filter", "Run Zig tests matching the supplied substring.") orelse &.{},
     });
     if (libc_file) |path| unit_tests.setLibCFile(.{ .cwd_relative = path });
     linkTestLibraries(test_module, b, config, &unit_tests.step);
-    if (use_windows) {
-        // Tests link the MSVC backend; the core archive only needs its headers.
-        unit_tests.linkage = .dynamic;
-        if (windows_path) |path| {
-            test_module.addObjectFile(.{ .cwd_relative = path });
-        } else if (builtin.os.tag == .windows) {
-            const backend = addWindowsBuild(b, target, optimize);
-            test_module.addObjectFile(backend.library);
-            unit_tests.step.dependOn(backend.step);
-        } else {
-            unit_tests.step.dependOn(&b.addFail("Windows tests require a Windows host or -Dwindows-lib").step);
-        }
-        test_module.linkSystemLibrary("windowsapp", .{});
-        test_module.linkSystemLibrary("runtimeobject", .{});
-        test_module.linkSystemLibrary("iphlpapi", .{});
-    }
     unit_tests.step.dependOn(api_codegen_step);
     check.dependOn(&unit_tests.step);
     const run_unit_tests = b.addRunArtifact(unit_tests);
@@ -253,34 +229,6 @@ pub fn build(b: *std.Build) void {
     });
     const docs_step = b.step("docs", "Install docs into zig-out/docs");
     docs_step.dependOn(&install_docs.step);
-}
-
-// CMake builds the static Windows backend with MSVC.
-fn addWindowsBuild(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) struct {
-    library: std.Build.LazyPath,
-    step: *std.Build.Step,
-} {
-    const architecture = switch (target.result.cpu.arch) {
-        .aarch64 => "ARM64",
-        .x86_64 => "x64",
-        .x86 => "Win32",
-        else => std.debug.panic("Unsupported Windows architecture", .{}),
-    };
-    const configuration = if (optimize == .debug) "Debug" else "Release";
-    const configure = b.addSystemCommand(&.{ "cmake", "-G", "Visual Studio 17 2022", "-A", architecture, "-S" });
-    configure.addDirectoryArg(b.path("."));
-    configure.addArg("-B");
-    const directory = configure.addOutputDirectoryArg("windows");
-    configure.addArgs(&.{ "-DPP_BUILD_WINDOWS=ON", "-DPP_BUILD_LIBRARY=OFF" });
-    configure.has_side_effects = true;
-    const compile = b.addSystemCommand(&.{ "cmake", "--build" });
-    compile.addDirectoryArg(directory);
-    compile.addArgs(&.{ "--config", configuration, "--target", "partout-windows-backend" });
-    compile.has_side_effects = true;
-    return .{
-        .library = directory.path(b, b.fmt("{s}/partout-windows-backend.lib", .{configuration})),
-        .step = &compile.step,
-    };
 }
 
 fn parseLibCInstallation(
@@ -311,11 +259,11 @@ fn pathOption(
         if (required) std.debug.panic("-{s} is required by the selected build options", .{name});
         return null;
     };
-    // Path existence and vendor framework probes affect the configured graph.
-    b.graph.poisonCache();
     if (raw.len == 0) std.debug.panic("-{s} cannot be empty", .{name});
 
     const path = if (std.fs.path.isAbsolute(raw)) raw else (b.root.joinString(b.allocator, raw) catch @panic("OOM"));
+    // Track existence checks without disabling the build configuration cache.
+    b.dependOnDirectoryContents(.{ .cwd_relative = std.fs.path.dirname(path) orelse path });
     std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch
         std.debug.panic("-{s} path is missing: {s}", .{ name, path });
     return b.dupe(path);
@@ -424,9 +372,6 @@ fn createPartoutModule(
     c_bindings.addImports(module);
 
     if (add_c_sources) {
-        if (config.target.result.os.tag == .windows) {
-            addCSourceFiles(module, &.{"src/c/portable/tun_windows.c"});
-        }
         addCSources(module, config.openvpn, config.wireguard);
         addCryptoCSources(module, config);
     }
@@ -493,6 +438,7 @@ fn configurePartoutModule(
     if (config.target.result.os.tag == .windows) {
         module.linkSystemLibrary("bcrypt", .{});
         module.linkSystemLibrary("ole32", .{});
+        module.linkSystemLibrary("pathcch", .{});
         module.linkSystemLibrary("ws2_32", .{});
     }
 }
@@ -505,9 +451,6 @@ fn configureCHeadersAndMacros(
     consumer.addIncludePath(b.path("src"));
     consumer.addIncludePath(b.path("src/c/portable/include"));
     consumer.addIncludePath(b.path("src/c/crypto/include"));
-    if (config.target.result.os.tag == .windows) {
-        consumer.addIncludePath(b.path("cross/windows/include"));
-    }
     if (config.openvpn) {
         consumer.addIncludePath(b.path("src/openvpn/c/include"));
     }
@@ -525,7 +468,6 @@ fn configureCHeadersAndMacros(
         addCMacro(consumer, "PARTOUT_CRYPTO_MBEDTLS", "1");
     }
     addCMacro(consumer, "PARTOUT_OPENVPN", if (config.openvpn) "1" else "0");
-    addCMacro(consumer, "PARTOUT_WINDOWS_RUNTIME", if (config.windows) "1" else "0");
     addCMacro(consumer, "PARTOUT_WIREGUARD", if (config.wireguard) "1" else "0");
     addCMacro(
         consumer,
@@ -566,6 +508,7 @@ fn addVendorIncludePaths(
         const include_path = paths.include orelse continue;
         const framework_name = paths.vendor.frameworkName();
         if (config.target.result.os.tag.isDarwin()) {
+            b.dependOnDirectoryContents(.{ .cwd_relative = include_path });
             const framework = b.fmt("{s}/{s}.framework", .{ include_path, framework_name });
             std.Io.Dir.cwd().access(b.graph.io, framework, .{}) catch {
                 consumer.addSystemIncludePath(.{ .cwd_relative = include_path });
@@ -598,6 +541,7 @@ fn linkTestLibraries(
         };
         const framework_name = paths.vendor.frameworkName();
         if (config.target.result.os.tag.isDarwin()) {
+            b.dependOnDirectoryContents(.{ .cwd_relative = library_path });
             const framework = b.fmt("{s}/{s}.framework", .{ library_path, framework_name });
             std.Io.Dir.cwd().access(b.graph.io, framework, .{}) catch {
                 const archive = b.fmt(
@@ -723,12 +667,14 @@ fn addCSources(module: *std.Build.Module, use_openvpn: bool, use_wireguard: bool
     addCSourceFiles(module, &.{
         "src/c/portable/common.c",
         "src/c/portable/dns.c",
+        "src/c/portable/file.c",
         "src/c/portable/lib.c",
+        "src/c/portable/log.c",
         "src/c/portable/mux.c",
         "src/c/portable/network.c",
         "src/c/portable/prng.c",
         "src/c/portable/socket.c",
-        "src/c/portable/tun_posix.c",
+        "src/c/portable/tun.c",
         "src/c/portable/zd.c",
     });
 

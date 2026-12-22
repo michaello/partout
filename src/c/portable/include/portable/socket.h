@@ -15,7 +15,6 @@
 
 #pragma clang assume_nonnull begin
 
-/* The available protocols. */
 typedef enum {
     PPSocketProtoTCP,
     PPSocketProtoUDP
@@ -28,7 +27,7 @@ typedef struct __pp_socket_struct *pp_socket;
 void pp_socket_free(pp_socket sock);
 
 /* Platform policy for transport sockets, including descriptors owned by a backend.
- * POSIX uses native descriptors; Windows uses wrapper pointers encoded as uintptr_t.
+ * POSIX uses native descriptors; Windows uses native SOCKET values.
  * The borrowed context must outlive calls through this configurator. */
 typedef struct {
     void *_Nullable ctx;
@@ -37,35 +36,33 @@ typedef struct {
                       const pp_socket_fd *fds, size_t fds_len);
 } pp_socket_configurator;
 
-
 /* Configure existing descriptors without taking ownership. Empty batches succeed. */
 bool pp_socket_configure_descriptors(pp_socket_configurator configurator,
                                      const pp_reachability *_Nullable reachability,
                                      const pp_socket_fd *_Nullable fds, size_t fds_len);
 
-/* Create a nonblocking connected socket, or bind unconnected UDP to a numeric local endpoint
- * Unconnected IPv6 is IPv6-only unless dual_stack is enabled; configuration runs before bind.
- * Dual-stack wildcard binds fall back to IPv4 when IPv6 is unsupported.
- * timeout_ms applies only to connected sockets. */
-typedef bool (*pp_socket_configure)(void *_Nullable ctx,
-                                    pp_socket_fd fd,
+typedef bool (*pp_socket_configure)(void *_Nullable ctx, pp_socket_fd fd,
                                     const pp_reachability *_Nullable reachability);
 
 typedef struct {
     bool unconnected;
-    bool dual_stack; /* Only for unconnected IPv6 UDP; accepts IPv4-mapped traffic. */
+    bool dual_stack;
     int timeout_ms;
     const pp_reachability *_Nullable reachability;
     pp_socket_configure _Nullable configure;
     void *_Nullable configure_ctx;
 } pp_socket_open_options;
 
+/* Create a nonblocking connected socket, or bind unconnected UDP to a numeric local endpoint
+ * Unconnected IPv6 is IPv6-only unless dual_stack is enabled; configuration runs before bind.
+ * Dual-stack wildcard binds fall back to IPv4 when IPv6 is unsupported.
+ * timeout_ms applies only to connected sockets. */
 pp_socket _Nullable pp_socket_open(const char *hostname,
                                    pp_socket_proto proto,
                                    uint16_t port,
                                    const pp_socket_open_options *options);
 
-/* Numeric UDP endpoint. family is 4 or 6; port and scope_id are host endian. */
+/* Numeric packet endpoint: family 4 or 6, host-endian port and scope_id. */
 typedef struct {
     uint8_t address[16];
     uint32_t scope_id;
@@ -98,6 +95,10 @@ pp_fd pp_socket_get_watch_fd(pp_socket sock);
 
 /* Configure nonblocking I/O for the native socket. */
 int pp_socket_set_nonblocking(pp_socket_fd fd);
+
+/* Configure and reset socket readiness events. */
+bool pp_socket_set_event_mask(pp_socket sock, bool read, bool write);
+bool pp_socket_reset_events(pp_socket sock);
 
 int pp_socket_last_error_binding(void);
 

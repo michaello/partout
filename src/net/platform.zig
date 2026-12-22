@@ -194,9 +194,16 @@ pub const Platform = struct {
         }
         self.callbacks_mutex.unlock();
 
-        log.write(.debug, "Reachability changed");
         if (handler) |block| {
             defer self.monitor_drainer.leave(&self.callbacks_mutex);
+            if (builtin.abi.isAndroid() and @hasField(ReachabilityInfo, "network_handle")) {
+                log.writef(.debug, "Network reachability changed: reachable={}, network_handle={}", .{
+                    reachability.reachable,
+                    reachability.network_handle,
+                });
+            } else {
+                log.writef(.debug, "Network reachability changed: reachable={}", .{reachability.reachable});
+            }
             block.onReachability(reachability);
         }
     }
@@ -210,9 +217,9 @@ pub const Platform = struct {
         }
         self.callbacks_mutex.unlock();
 
-        log.write(.debug, "Network better path available");
         if (handler) |block| {
             defer self.monitor_drainer.leave(&self.callbacks_mutex);
+            log.write(.info, "Network better path available");
             block.onBetterPath();
         }
     }
@@ -295,7 +302,7 @@ fn ctrlSetTunnelSettings(ptr: ?*anyopaque, info: api.TunnelRemoteInfoWrapper) Tu
     const allocator = std.heap.c_allocator;
 
     var c_uuid: util.TemporaryCString = .{};
-    try c_uuid.init(allocator, info.original_module_id[0..]);
+    try c_uuid.init(allocator, info.profile.id[0..]);
     defer c_uuid.deinit();
     const c_info = try core.util.encodeJsonValueZ(allocator, info);
     defer allocator.free(c_info);
@@ -303,10 +310,7 @@ fn ctrlSetTunnelSettings(ptr: ?*anyopaque, info: api.TunnelRemoteInfoWrapper) Tu
     log.write(.debug, "Platform: Set tunnel");
     const set_tunnel = self.fnt.set_tunnel orelse
         @panic("Platform function table has no set_tunnel callback");
-    const maybe_tun = set_tunnel(self.ref, c_uuid.ptr(), c_info.ptr);
-    const tun = maybe_tun orelse {
-        return error.TunNotAvailable;
-    };
+    const tun = set_tunnel(self.ref, c_uuid.ptr(), c_info.ptr) orelse return error.TunNotAvailable;
     errdefer io_c.pp_tun_free(tun);
     return TunWrapper.create(allocator, tun);
 }
@@ -402,14 +406,12 @@ fn socketFactoryCreate(
     ptr: ?*anyopaque,
     allocator: std.mem.Allocator,
     endpoint: ?api.ExtendedEndpoint,
-    local_port: u16,
     reachability: ?ReachabilityInfo,
     timeout: c_int,
 ) SocketFactory.Error!io.LinkDescriptor {
     const self: *Platform = @ptrCast(@alignCast(ptr.?));
     const effective_reachability = reachability orelse self.currentReachability();
-    var options = self.socketOptions(effective_reachability, timeout);
-    if (endpoint == null) options.port = local_port;
+    const options = self.socketOptions(effective_reachability, timeout);
     log.write(.info, "Creating SocketWrapper");
     const wrapper = try SocketWrapper.create(allocator, endpoint, options) orelse
         return error.LinkNotActive;
@@ -427,17 +429,15 @@ fn socketFactoryCreateWithFallback(
     ptr: ?*anyopaque,
     allocator: std.mem.Allocator,
     endpoint: ?api.ExtendedEndpoint,
-    local_port: u16,
     reachability: ?ReachabilityInfo,
     timeout: c_int,
 ) SocketFactory.Error!io.LinkDescriptor {
-    return socketFactoryCreate(ptr, allocator, endpoint, local_port, reachability, timeout) catch |err| {
+    return socketFactoryCreate(ptr, allocator, endpoint, reachability, timeout) catch |err| {
         if (err != error.LinkNotActive or endpoint != null) return err;
         // The portable API reports native open failures as null. Retry the
-        // unconnected link with IPv4, preserving port and host configuration.
+        // unconnected link with IPv4, preserving host configuration.
         const self: *Platform = @ptrCast(@alignCast(ptr.?));
         var options = self.socketOptions(reachability orelse self.currentReachability(), timeout);
-        options.port = local_port;
         options.ipv6 = false;
         log.write(.info, "Retry unconnected UDP socket with IPv4");
         const wrapper = try SocketWrapper.create(allocator, null, options) orelse return error.LinkNotActive;
@@ -480,14 +480,6 @@ fn cOnReachability(ctx: ?*anyopaque, reachability: [*c]const ReachabilityInfo) c
     if (reachability == null) return;
     const reach = reachability.*;
     self.notifyReachability(reach);
-    if (builtin.abi.isAndroid() and @hasField(ReachabilityInfo, "network_handle")) {
-        log.writef(.debug, "Network reachability changed: reachable={}, network_handle={}", .{
-            reach.reachable,
-            reach.network_handle,
-        });
-    } else {
-        log.writef(.debug, "Network reachability changed: reachable={}", .{reach.reachable});
-    }
 }
 
 fn cOnBetterPath(ctx: ?*anyopaque) callconv(.c) void {

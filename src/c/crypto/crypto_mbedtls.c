@@ -15,6 +15,7 @@
 #endif
 #include <psa/crypto.h>
 #include "portable/common.h"
+#include "portable/file.h"
 #include "crypto/keys.h"
 #include "crypto_mbedtls_api.h"
 
@@ -891,7 +892,7 @@ failure:
 
 pp_crypto_fnt pp_crypto_fnt_mbedtls(void) {
     pp_crypto_fnt table = {
-        .name = "mbed",
+        .name = "MbedTLS",
 
         .enc = {
             .init_seed = pp_mbed_crypto_init_seed,

@@ -72,89 +72,128 @@ pub export fn partout_version() callconv(.c) [*:0]const u8 {
     return version.number.ptr;
 }
 
-pub export fn partout_init(args_pointer: ?*const partout_c.partout_init_args) callconv(.c) void {
+pub export fn partout_log_init(args_pointer: ?*const partout_c.partout_log_options) callconv(.c) void {
     const args = args_pointer orelse return;
-    log.init(args.logs_private_data, args.logger_fn, args.logger_ctx);
-    if (comptime builtin.os.tag == .windows and build_options.windows) {
-        ffi.io.windows_set_logger(nativeLogger);
-    }
-}
-
-fn nativeLogger(level: c_int, message: [*c]const u8) callconv(.c) void {
-    if (message == null) return;
-    const severity = std.enums.fromInt(log.Level, level) orelse return;
-    log.writeCString(severity, @ptrCast(message));
+    var options = log.default_options;
+    options.max_level = api.LogLevel.parseFromRaw(args.level) orelse .debug;
+    options.max_age = args.max_age_seconds;
+    if (args.format) |value| options.format = std.mem.span(value);
+    if (args.max_file_bytes != 0) options.max_size = args.max_file_bytes;
+    if (args.max_history_lines != 0) options.max_history_lines = args.max_history_lines;
+    if (args.max_history_bytes != 0) options.max_history_bytes = args.max_history_bytes;
+    if (args.max_pending_bytes != 0) options.max_pending_bytes = args.max_pending_bytes;
+    log.init(options, args.private_data, args.callback, args.ctx);
 }
 
 pub export fn partout_import_profile(
     c_text: ?[*:0]const u8,
+    c_profile_id: ?[*:0]const u8,
     c_name: ?[*:0]const u8,
+    c_module_import_context: ?[*:0]const u8,
 ) callconv(.c) ?[*:0]u8 {
     const text_ptr = c_text orelse return null;
 
-    var importer = abi.Importer.init(allocator) catch
-        return abi.errorPayloadAllocZ(allocator, .{ .code = .outOfMemory }, null);
-    defer importer.deinit(allocator);
     var parse_error_info: api.ParseErrorInfo = .{};
     defer parse_error_info.deinit(allocator);
     const import_context = core.ImportContext.init(&parse_error_info, null);
-
-    const profile_json = importer.importProfile(
-        allocator,
-        util.borrowedCString(text_ptr),
-        if (c_name) |name| util.borrowedCString(name) else null,
-        import_context,
-    ) catch |err|
-        return abi.importErrorPayloadAllocZ(allocator, err, import_context);
+    const profile_json = importProfile(text_ptr, c_profile_id, c_name, c_module_import_context, &parse_error_info) catch |err| return switch (err) {
+        error.InvalidContext => {
+            log.writef(.err, "Unable to parse import context: {s}", .{@errorName(err)});
+            return abi.errorPayloadAllocZ(allocator, .{ .code = .decoding }, null);
+        },
+        else => |import_error| abi.importErrorPayloadAllocZ(allocator, import_error, import_context),
+    };
 
     return abi.successPayloadAllocZ(allocator, profile_json.ptr);
 }
 
-pub export fn partout_import_module(
+pub export fn partout_import_profile_raw(
     c_text: ?[*:0]const u8,
-    c_context: ?[*:0]const u8,
+    c_profile_id: ?[*:0]const u8,
+    c_name: ?[*:0]const u8,
+    c_module_import_context: ?[*:0]const u8,
 ) callconv(.c) ?[*:0]u8 {
     const text_ptr = c_text orelse return null;
+    const profile_json = importProfile(text_ptr, c_profile_id, c_name, c_module_import_context, null) catch return null;
+    return profile_json.ptr;
+}
 
-    var importer = abi.Importer.init(allocator) catch
-        return abi.errorPayloadAllocZ(allocator, .{ .code = .outOfMemory }, null);
+fn importProfile(
+    text_ptr: [*:0]const u8,
+    c_profile_id: ?[*:0]const u8,
+    c_name: ?[*:0]const u8,
+    c_module_import_context: ?[*:0]const u8,
+    parse_error_info: ?*api.ParseErrorInfo,
+) (abi.ImportAndEncodeError || error{InvalidContext})![:0]u8 {
+    const profile_id = if (c_profile_id) |id|
+        core.parseId(util.borrowedCString(id)) orelse return error.InvalidProfile
+    else
+        null;
+    var importer = try abi.Importer.init(allocator);
     defer importer.deinit(allocator);
+    var module_context = try parseModuleImportContext(c_module_import_context);
+    defer if (module_context) |*context| context.deinit(allocator);
+    var profile = try importer.decodeProfile(
+        allocator,
+        util.borrowedCString(text_ptr),
+        if (c_name) |name| util.borrowedCString(name) else null,
+        if (module_context) |*context| context else null,
+        parse_error_info,
+    );
+    defer profile.deinit(allocator);
+    if (profile_id) |id| profile.id = id;
+    return api.encodeProfileZ(allocator, &profile);
+}
+
+pub export fn partout_import_module(
+    c_text: ?[*:0]const u8,
+    c_module_import_context: ?[*:0]const u8,
+) callconv(.c) ?[*:0]u8 {
+    const text_ptr = c_text orelse return null;
     var parse_error_info: api.ParseErrorInfo = .{};
     defer parse_error_info.deinit(allocator);
-
-    var module_context: ?api.ModuleImportContext = null;
-    defer if (module_context) |*context| context.deinit(allocator);
-    if (c_context) |context_ptr| {
-        module_context = api.ModuleImportContext.parse(
-            allocator,
-            util.borrowedCString(context_ptr),
-        ) catch |err| return switch (err) {
-            error.OutOfMemory => abi.errorPayloadAllocZ(allocator, .{ .code = .outOfMemory }, null),
-            else => abi.errorPayloadAllocZ(allocator, .{ .code = .decoding }, null),
-        };
-    }
-
-    const module_json = if (module_context) |*context|
-        importer.importModuleWithContext(
-            allocator,
-            util.borrowedCString(text_ptr),
-            context,
-            &parse_error_info,
-        ) catch |err| return abi.importErrorPayloadAllocZ(
-            allocator,
-            err,
-            core.ImportContext.init(&parse_error_info, null),
-        )
-    else blk: {
-        const import_context = core.ImportContext.init(&parse_error_info, null);
-        break :blk importer.importModule(
-            allocator,
-            util.borrowedCString(text_ptr),
-            import_context,
-        ) catch |err| return abi.importErrorPayloadAllocZ(allocator, err, import_context);
+    const import_context = core.ImportContext.init(&parse_error_info, null);
+    const module_json = importModule(text_ptr, c_module_import_context, &parse_error_info) catch |err| return switch (err) {
+        error.InvalidContext => {
+            log.writef(.err, "Unable to parse import context: {s}", .{@errorName(err)});
+            return abi.errorPayloadAllocZ(allocator, .{ .code = .decoding }, null);
+        },
+        else => |import_error| abi.importErrorPayloadAllocZ(allocator, import_error, import_context),
     };
-
     return abi.successPayloadAllocZ(allocator, module_json.ptr);
+}
+
+pub export fn partout_import_module_raw(
+    c_text: ?[*:0]const u8,
+    c_module_import_context: ?[*:0]const u8,
+) callconv(.c) ?[*:0]u8 {
+    const text_ptr = c_text orelse return null;
+    const module_json = importModule(text_ptr, c_module_import_context, null) catch return null;
+    return module_json.ptr;
+}
+
+fn importModule(
+    text_ptr: [*:0]const u8,
+    c_module_import_context: ?[*:0]const u8,
+    parse_error_info: ?*api.ParseErrorInfo,
+) (abi.ImportAndEncodeError || error{InvalidContext})![:0]u8 {
+    var importer = try abi.Importer.init(allocator);
+    defer importer.deinit(allocator);
+    var module_context = try parseModuleImportContext(c_module_import_context);
+    defer if (module_context) |*context| context.deinit(allocator);
+    if (module_context) |*context| {
+        return importer.importModuleWithContext(allocator, util.borrowedCString(text_ptr), context, parse_error_info);
+    }
+    const import_context = core.ImportContext.init(parse_error_info, null);
+    return importer.importModule(allocator, util.borrowedCString(text_ptr), import_context);
+}
+
+fn parseModuleImportContext(c_context: ?[*:0]const u8) (error{ OutOfMemory, InvalidContext })!?api.ModuleImportContext {
+    const context_ptr = c_context orelse return null;
+    return api.ModuleImportContext.parse(allocator, util.borrowedCString(context_ptr)) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidContext,
+    };
 }
 
 pub export fn partout_export_module(
@@ -169,14 +208,46 @@ pub export fn partout_export_module(
         allocator,
         util.borrowedCString(json_ptr),
     ) catch |err| {
-        log.writef(.fault, "Unable to parse module: {s}", .{@errorName(err)});
+        log.writef(.err, "Unable to parse module: {s}", .{@errorName(err)});
         return null;
     };
     defer module.deinit(allocator);
     return importer.exportModule(allocator, &module) catch |err| {
-        log.writef(.fault, "Unable to export module: {s}", .{@errorName(err)});
+        log.writef(.err, "Unable to export module: {s}", .{@errorName(err)});
         return null;
     };
+}
+
+pub export fn partout_wireguard_genkey() callconv(.c) ?[*:0]u8 {
+    if (!build_options.wireguard) {
+        log.write(.fault, "WireGuard is not implemented");
+        return null;
+    }
+    return wireguard.generatePrivateKey(allocator) catch return null;
+}
+
+pub export fn partout_wireguard_pubkey(
+    c_key: ?[*:0]const u8,
+) callconv(.c) ?[*:0]u8 {
+    if (!build_options.wireguard) {
+        log.write(.fault, "WireGuard is not implemented");
+        return null;
+    }
+    const key_ptr = c_key orelse return null;
+    return wireguard.derivePublicKey(
+        allocator,
+        core.util.borrowedCString(key_ptr),
+    ) catch return null;
+}
+
+pub export fn partout_tun_wrap_fd(fd: c_int, owned: bool) callconv(.c) partout_c.partout_tun {
+    if (comptime !@hasDecl(ffi.io, "pp_tun_wrap_fd")) return null;
+    return @ptrCast(ffi.io.pp_tun_wrap_fd(fd, owned));
+}
+
+pub export fn partout_tun_wrap_callbacks(ctx: ?*anyopaque, callbacks: [*c]const partout_c.partout_tun_callbacks) callconv(.c) partout_c.partout_tun {
+    if (callbacks == null) return null;
+    return @ptrCast(ffi.io.pp_tun_wrap_callbacks(ctx, @ptrCast(callbacks)));
 }
 
 pub export fn partout_daemon_start(
@@ -190,9 +261,9 @@ pub export fn partout_daemon_start(
     var error_info: api.JsonErrorInfo = .{};
     var options = abi.DaemonOptions.init(allocator, args.*, &error_info) catch |err| {
         if (error_info.key) |key| {
-            log.writef(.fault, "Unable to parse profile: {s}, {s}", .{ @errorName(err), key });
+            log.writef(.err, "Unable to parse profile: {s}, {s}", .{ @errorName(err), key });
         } else {
-            log.writef(.fault, "Unable to parse profile: {s}", .{@errorName(err)});
+            log.writef(.err, "Unable to parse profile: {s}", .{@errorName(err)});
         }
         return partout_c.PartoutCompletionCodeArgs;
     };
@@ -225,11 +296,6 @@ pub export fn partout_daemon_hold() callconv(.c) void {
     runtime.hold();
 }
 
-pub export fn partout_tun_wrap_fd(fd: c_int, owned: bool) callconv(.c) partout_c.partout_tun {
-    if (comptime @hasDecl(ffi.io, "pp_tun_wrap_fd")) return @ptrCast(ffi.io.pp_tun_wrap_fd(fd, owned));
-    return null;
-}
-
 pub export fn partout_daemon_stop() callconv(.c) void {
     const runtime = daemon_runtime orelse return;
     const is_daemon = runtime.options.is_daemon;
@@ -237,28 +303,6 @@ pub export fn partout_daemon_stop() callconv(.c) void {
     runtime.destroy(allocator);
     daemon_runtime = null;
     if (is_daemon) daemon_process_lock.release();
-}
-
-pub export fn partout_wireguard_genkey() callconv(.c) ?[*:0]u8 {
-    if (!build_options.wireguard) {
-        log.write(.fault, "WireGuard is not implemented");
-        return null;
-    }
-    return wireguard.generatePrivateKey(allocator) catch return null;
-}
-
-pub export fn partout_wireguard_pubkey(
-    c_key: ?[*:0]const u8,
-) callconv(.c) ?[*:0]u8 {
-    if (!build_options.wireguard) {
-        log.write(.fault, "WireGuard is not implemented");
-        return null;
-    }
-    const key_ptr = c_key orelse return null;
-    return wireguard.derivePublicKey(
-        allocator,
-        core.util.borrowedCString(key_ptr),
-    ) catch return null;
 }
 
 fn releaseDaemonBindings(bindings: ?*const partout_c.partout_daemon_bindings) void {

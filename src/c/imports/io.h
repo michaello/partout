@@ -8,6 +8,5 @@
 #include <portable/tun.h>
 #include <portable/tun_ctrl.h>
 #if PARTOUT_WINDOWS
-#include <windows/abi.h>
-#include <windows/log.h>
+#include <winerror.h>
 #endif

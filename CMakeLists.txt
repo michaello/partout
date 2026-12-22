@@ -4,8 +4,21 @@ if(POLICY CMP0184)
     cmake_policy(SET CMP0184 NEW)
 endif()
 project(Partout LANGUAGES C)
+include(GNUInstallDirs)
 
 option(PP_BUILD_LIBRARY "Build the Partout library" ON)
+option(PP_BUILD_CPP_RUNTIME "Build the portable C++ runtime" OFF)
+option(PP_BUILD_WINRT "Build the WinRT VpnChannel runtime" OFF)
+option(PP_BUILD_WINTUN "Build the Wintun/Winsock runtime" OFF)
+if(PP_BUILD_WINRT OR PP_BUILD_WINTUN)
+    set(PP_BUILD_CPP_RUNTIME ON)
+endif()
+if(NOT WIN32 AND (PP_BUILD_WINRT OR PP_BUILD_WINTUN))
+    message(FATAL_ERROR "WinRT and Wintun require Windows")
+endif()
+if(PP_BUILD_WINRT AND PP_BUILD_WINTUN)
+    message(FATAL_ERROR "PP_BUILD_WINRT and PP_BUILD_WINTUN are mutually exclusive")
+endif()
 option(PP_BUILD_USE_OPENSSL "Enable the OpenSSL backend" OFF)
 option(PP_BUILD_USE_MBEDTLS "Enable the MbedTLS backend" OFF)
 option(PP_BUILD_USE_OPENVPN "Enable OpenVPN" OFF)
@@ -38,6 +51,16 @@ set(PP_BUILD_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/bin/${PLATFORM_NAME}-${ARCH_NAM
     CACHE PATH "Build output directory")
 file(TO_CMAKE_PATH "${PP_BUILD_OUTPUT}" PP_BUILD_OUTPUT)
 
+# Multi-config generators must not overwrite another configuration's runtimes.
+get_property(partout_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+set(PARTOUT_OUTPUT_CONFIG "")
+if(partout_multi_config)
+    set(PARTOUT_OUTPUT_CONFIG "$<CONFIG>/")
+endif()
+
+# Distribute as SDK only if built as top level project.
+set(partout_install_sdk ${PROJECT_IS_TOP_LEVEL})
+
 # Resolve the Apple SDK once for both Zig and the Go bridge.
 if(APPLE)
     if(IS_DIRECTORY "${CMAKE_OSX_SYSROOT}")
@@ -53,8 +76,18 @@ if(APPLE)
     endif()
 endif()
 
-include("cmake/windows.cmake")
+# Public C ABI headers are available even when the native library is disabled.
+configure_file(src/partout.h include/partout.h COPYONLY)
+add_library(partout-headers INTERFACE)
+add_library(Partout::Headers ALIAS partout-headers)
+target_include_directories(partout-headers INTERFACE
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+
 include("cmake/vendors.cmake")
 include("cmake/core.cmake")
+include("cmake/models.cmake")
 include("cmake/runtimes.cmake")
+include("cmake/exports.cmake")
 include("cmake/install.cmake")
+include("cmake/tests.cmake")

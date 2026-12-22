@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: 2026 Davide De Rosa
+//
+// SPDX-License-Identifier: GPL-3.0
+
+import NetworkExtension
+
+/// ``NEProtocolCoder`` encoding to and from a keychain.
+public struct KeychainNEProtocolCoder: NEProtocolCoder {
+    public struct LegacyOptions: Sendable {
+        public let title: @Sendable (Profile) -> String
+
+        public init(title: @escaping @Sendable (Profile) -> String) {
+            self.title = title
+        }
+    }
+
+    private let ctx: LogContext
+
+    private let tunnelBundleIdentifier: String
+
+    private let coder: ProfileCoder
+
+    private let protection: @Sendable () throws -> NETunnelProtection
+
+    private let keychain: Keychain
+
+    private let legacyOptions: LegacyOptions?
+
+    public init(
+        _ ctx: LogContext,
+        tunnelBundleIdentifier: String,
+        coder: ProfileCoder,
+        keychain: Keychain,
+        legacyOptions: LegacyOptions? = nil,
+        protection: @escaping @Sendable () throws -> NETunnelProtection = { .disabled }
+    ) {
+        self.ctx = ctx
+        self.tunnelBundleIdentifier = tunnelBundleIdentifier
+        self.coder = coder
+        self.protection = protection
+        self.keychain = keychain
+        self.legacyOptions = legacyOptions
+    }
+
+    public func owns(_ protocolConfiguration: NETunnelProviderProtocol, for profileId: Profile.ID) -> Bool {
+        guard let managerReference = protocolConfiguration.passwordReference else {
+            return false
+        }
+        do {
+            let currentReference = try keychain.passwordReference(
+                for: profileId.uuidString
+            )
+            return managerReference == currentReference
+        } catch {
+            return false
+        }
+    }
+
+    public func protocolConfiguration(from profile: Profile) throws -> NETunnelProviderProtocol {
+        let protection = try protection()
+        try protection.validate(profile)
+        let passwordReference: Data
+
+        // Legacy had side-effect, actively writes to keychain
+        if let legacyOptions {
+            let encoded = try coder.string(fromProfile: profile)
+            passwordReference = try keychain.set(
+                password: encoded,
+                for: profile.id.uuidString,
+                metadata: [
+                    .label(legacyOptions.title(profile))
+                ]
+            )
+        } else {
+            // Going forward, rely on external reference
+            passwordReference = try keychain.passwordReference(for: profile.id.uuidString)
+        }
+
+        let proto = NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = tunnelBundleIdentifier
+        proto.serverAddress = NEProtocolCoderServerAddress
+        proto.passwordReference = passwordReference
+        try protection.apply(to: proto, profile: profile)
+        return proto
+    }
+
+    public func profile(from protocolConfiguration: NETunnelProviderProtocol) throws -> Profile {
+        guard let passwordReference = protocolConfiguration.passwordReference else {
+            throw PartoutError(.decoding)
+        }
+        let encoded = try keychain.password(forReference: passwordReference)
+        return try coder.profile(fromString: encoded)
+    }
+}

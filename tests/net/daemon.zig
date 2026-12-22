@@ -5,7 +5,6 @@
 const std = @import("std");
 
 const source = @import("source");
-const NativeRuntime = @import("../native_runtime.zig").NativeRuntime;
 const builtin = @import("builtin");
 const io = source.net_io;
 
@@ -16,6 +15,7 @@ const ConnectionWorker = source.net_connection_worker.ConnectionWorker;
 const net = source.net;
 const Looper = source.net_looper.Looper;
 const mock_mod = source.mock;
+const test_helpers = @import("looper_test_helpers.zig");
 
 const api = core.api;
 
@@ -23,10 +23,6 @@ const Daemon = daemon.Daemon;
 const ConnectionGate = daemon_helpers.ConnectionGate;
 
 test "daemon terminates and cancels after terminal looper failure" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    // Windows I/O polling is not implemented yet.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Factory = struct {
         const endpoint_list = [_]api.ExtendedEndpoint{
             api.ExtendedEndpoint.init("192.0.2.1", .init(.udp, 1194)).?,
@@ -42,7 +38,7 @@ test "daemon terminates and cancels after terminal looper failure" {
             _: net.ConnectionModule,
             _: net.Sandbox,
         ) net.ConnectionCreateError!net.Connection {
-            return .{ .ptr = ptr.?, .vtable = &vtable, .daemon_io = .none };
+            return .{ .ptr = ptr.?, .vtable = &vtable, .daemon_io = test_connection };
         }
 
         fn terminate(raw: *anyopaque) void {
@@ -124,8 +120,6 @@ test "daemon terminates and cancels after terminal looper failure" {
 }
 
 test "daemon dispatches controls to actor and owns queued establishment metadata" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Probe = struct {
         events: net.Connection.Events = undefined,
@@ -154,7 +148,7 @@ test "daemon dispatches controls to actor and owns queued establishment metadata
             const sink = self.events;
             std.debug.assert(daemon.testing.isCurrentThread(self.daemon.implementation.connection));
             std.debug.assert(self.shutdown_count == self.stop_count + 1);
-            std.debug.assert(!self.looper.isLinkAttached() and !self.looper.isTunAttached());
+            std.debug.assert(!self.looper.isAttached(.link) and !self.looper.isAttached(.tun));
             self.stop_count += 1;
             const status = self.daemon.snapshot_publisher.environment.connection_status;
             sink.emit(.stopped);
@@ -197,7 +191,7 @@ test "daemon dispatches controls to actor and owns queued establishment metadata
             self.events = sb.events;
             self.looper = @ptrCast(@alignCast(sb.writer.?.ptr));
             self.profile = sb.profile;
-            return .{ .ptr = self, .vtable = &vtable, .daemon_io = .link };
+            return .{ .ptr = self, .vtable = &vtable, .daemon_io = test_looper };
         }
         fn endpoints(_: *anyopaque) ?[]const api.ExtendedEndpoint {
             const list = struct {
@@ -295,9 +289,6 @@ test "daemon dispatches controls to actor and owns queued establishment metadata
 }
 
 test "daemon preserves settings-only failure and hold behavior" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
     const Recorder = struct {
         caller_thread: std.Thread.Id,
         callbacks_on_caller: bool = true,
@@ -364,6 +355,7 @@ test "daemon preserves settings-only failure and hold behavior" {
                 try std.testing.expectEqual(@as(usize, 1), controller.clear_tunnel_settings_count);
                 try std.testing.expectEqual(@as(?api.PartoutErrorCode, if (fails and hold) .tunNotAvailable else null), recorder.last_error);
                 sut.stop();
+                try std.testing.expectEqual(@as(?api.PartoutErrorCode, if (fails and hold) .tunNotAvailable else null), recorder.last_error);
                 try std.testing.expectEqual(@as(usize, 1), controller.clear_tunnel_settings_count);
                 try std.testing.expect(recorder.callbacks_on_caller);
             }
@@ -372,8 +364,6 @@ test "daemon preserves settings-only failure and hold behavior" {
 }
 
 test "settings daemon creation rolls back allocation failures" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const Fixture = struct {
         fn create(allocator: std.mem.Allocator, profile: *const api.Profile, registry: *const net.ConnectionRegistry) !void {
             var controller = mock_mod.MockTunnelController{};
@@ -401,8 +391,6 @@ test "settings daemon creation rolls back allocation failures" {
 }
 
 test "daemon owns the profile and rolls back connection startup allocations" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Factory = struct {
         create_count: usize = 0,
@@ -418,7 +406,7 @@ test "daemon owns the profile and rolls back connection startup allocations" {
             self.create_count += 1;
             self.writer = sb.writer;
             self.profile = sb.profile;
-            return .{ .ptr = self, .vtable = &vtable, .daemon_io = .none };
+            return .{ .ptr = self, .vtable = &vtable, .daemon_io = test_connection };
         }
         fn destroy(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -492,6 +480,19 @@ test "daemon owns the profile and rolls back connection startup allocations" {
     return error.TestUnexpectedResult;
 }
 
+fn discardTun(_: *anyopaque, tun: io.TunDescriptor) net.ConnectionStartError!void {
+    tun.cleanup();
+}
+
+fn pauseReads(_: *anyopaque, _: io.Side, _: io.Packets, _: ?[]const io.SocketAddress) io.ReadAction {
+    return .pause;
+}
+
+fn ignoreFailure(_: *anyopaque, _: io.Side, _: io.Failure) void {}
+
+const test_connection = net.Connection.DaemonIO{ .connection = .{ .refresh = .restart, .commit = discardTun } };
+const test_looper = net.Connection.DaemonIO{ .looper = .{ .refresh = .restart, .submit_packets = pauseReads, .io_failed = ignoreFailure } };
+
 const FailingStartConnection = struct {
     terminal_daemon: ?*Daemon = null,
     start_count: usize = 0,
@@ -517,6 +518,7 @@ const FailingStartConnection = struct {
         return .{
             .ptr = self,
             .vtable = &vtable,
+            .daemon_io = test_looper,
         };
     }
 
@@ -534,8 +536,16 @@ const FailingStartConnection = struct {
 
     fn destroy(_: *anyopaque) void {}
 
+    fn endpoints(_: *anyopaque) ?[]const api.ExtendedEndpoint {
+        return null;
+    }
+
+    fn shutdown(_: *anyopaque, _: net.Connection.ShutdownReason) void {}
+
     const vtable = net.Connection.VTable{
+        .endpoints = endpoints,
         .start = start,
+        .shutdown = shutdown,
         .stop = stop,
         .network_change = networkChange,
         .better_path = betterPath,
@@ -561,8 +571,6 @@ fn mockIsReachable(ptr: ?*const anyopaque) bool {
 }
 
 test "daemon defers reporting with owned payloads and permits reentrant stop" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Factory = struct {
         events: net.Connection.Events = undefined,
@@ -575,7 +583,7 @@ test "daemon defers reporting with owned payloads and permits reentrant stop" {
         fn create(raw: ?*anyopaque, _: std.mem.Allocator, _: net.ConnectionModule, sb: net.Sandbox) net.ConnectionCreateError!net.Connection {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.events = sb.events;
-            return .{ .ptr = self, .vtable = &vtable, .daemon_io = .none };
+            return .{ .ptr = self, .vtable = &vtable, .daemon_io = test_connection };
         }
         fn betterPath(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -700,14 +708,143 @@ test "daemon defers reporting with owned payloads and permits reentrant stop" {
     try std.testing.expect(controller.valid_payload);
 }
 
+test "reentrant teardown during tunnel settings discards the returned TUN" {
+    const Probe = struct {
+        controller: mock_mod.MockTunnelController = .{},
+        daemon: *Daemon = undefined,
+        mode: std.meta.Tag(net.Connection.DaemonIO),
+        interrupt_rebind: bool,
+        handoffs: usize = 0,
+        tun: ?net.TunDescriptor = null,
+
+        fn settings(raw: ?*anyopaque, info: api.TunnelRemoteInfoWrapper) net.TunnelController.Error!*net.TunWrapper {
+            const controller: *mock_mod.MockTunnelController = @ptrCast(@alignCast(raw.?));
+            const self: *@This() = @fieldParentPtr("controller", controller);
+            const tunnel = try controller.interface().setTunnelSettings(info);
+            if (!self.interrupt_rebind) {
+                self.daemon.hold();
+            } else if (controller.set_tunnel_settings_count == 2) {
+                self.daemon.stop();
+            }
+            return tunnel;
+        }
+
+        fn create(raw: ?*anyopaque, _: std.mem.Allocator, _: net.ConnectionModule, _: net.Sandbox) net.ConnectionCreateError!net.Connection {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+                .daemon_io = switch (self.mode) {
+                    .connection => .{ .connection = .{ .commit = commit, .refresh = .{ .rebind = rebind } } },
+                    .looper => .{ .looper = .{
+                        .refresh = .{ .rebind = rebindLooper },
+                        .submit_packets = pauseReads,
+                        .io_failed = ignoreFailure,
+                    } },
+                },
+            };
+        }
+
+        fn start(_: *anyopaque, _: net.RemoteDescriptor) net.ConnectionStartError!net.Connection.StartResult {
+            return .started;
+        }
+
+        fn commit(raw: *anyopaque, tun: net.TunDescriptor) net.ConnectionStartError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.handoffs += 1;
+            self.tun = tun;
+        }
+
+        fn rebind(raw: *anyopaque, tun: net.TunDescriptor) net.ConnectionStartError!bool {
+            try commit(raw, tun);
+            return true;
+        }
+
+        fn rebindLooper(raw: *anyopaque, _: net.RemoteDescriptor) net.ConnectionStartError!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.handoffs += 1;
+            return true;
+        }
+
+        fn stop(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.tun) |tun| tun.cleanup();
+            self.tun = null;
+        }
+
+        fn socket(_: ?*anyopaque, allocator: std.mem.Allocator, _: ?api.ExtendedEndpoint, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
+            const wrapper = try io.SocketWrapper.create(allocator, null, .{ .ipv4 = true, .ipv6 = false }) orelse return error.LinkNotActive;
+            return wrapper.linkDescriptor();
+        }
+
+        const vtable = blk: {
+            var table = FailingStartConnection.vtable;
+            table.start = start;
+            table.stop = stop;
+            break :blk table;
+        };
+        const implementation = net.ConnectionImplementation.VTable{
+            .module_type = FailingStartConnection.moduleType,
+            .create_connection = create,
+        };
+    };
+    const allocator = std.testing.allocator;
+    var profile = try api.Profile.parse(allocator, mock_mod.connectionProfileJson());
+    defer profile.deinit(allocator);
+    const info = api.TunnelRemoteInfoWrapper{ .profile = profile };
+    for ([_]std.meta.Tag(net.Connection.DaemonIO){ .connection, .looper }) |mode| {
+        for ([_]bool{ false, true }) |interrupt_rebind| {
+            var probe = Probe{ .mode = mode, .interrupt_rebind = interrupt_rebind };
+            errdefer Probe.stop(&probe);
+            var registry = try net.ConnectionRegistry.init(allocator, &.{.{ .ptr = &probe, .vtable = &Probe.implementation }});
+            defer registry.deinit(allocator);
+            var controller = probe.controller.interface();
+            var table = controller.vtable.*;
+            table.set_tunnel_settings = Probe.settings;
+            controller.vtable = &table;
+            var factory = mock_mod.noopSocketFactory().vtable.*;
+            factory.create = Probe.socket;
+            var monitor = mock_mod.MockNetworkMonitor{};
+            const sut = try Daemon.create(allocator, &profile, .{
+                .objects = .{
+                    .registry = &registry,
+                    .controller = controller,
+                    .resolver = mock_mod.noopDNSResolver(),
+                    .factory = .{ .vtable = &factory },
+                    .monitor = monitor.interface(),
+                },
+                .options = .{ .starts_immediately = true },
+            });
+            defer sut.destroy();
+            probe.daemon = sut;
+            const owner = sut.implementation.connection;
+            try sut.start();
+            defer sut.stop();
+            try waitForConnectionRequest(owner);
+            try daemon.testing.perform(owner, .{ .onConnectionEvent = .{ .established = .{ .info = info } } });
+            if (interrupt_rebind) {
+                try std.testing.expectEqual(api.ConnectionStatus.connected, sut.snapshot_publisher.environment.connection_status);
+                try daemon.testing.perform(owner, .{ .onConnectionEvent = .{ .needs_rebind = info } });
+                try waitForConnectionRequest(owner);
+            }
+            try std.testing.expect(owner.connection == null);
+            // Only the initial commit before an interrupted rebind may reach the protocol.
+            const expected_handoffs: usize = if (interrupt_rebind and mode == .connection) 1 else 0;
+            try std.testing.expectEqual(expected_handoffs, probe.handoffs);
+            try std.testing.expectEqual(@as(usize, if (interrupt_rebind) 2 else 1), probe.controller.tun.cleanups);
+            try std.testing.expect(!owner.looper.isAttached(.link) and !owner.looper.isAttached(.tun));
+            try std.testing.expectEqual(api.ConnectionStatus.disconnected, sut.snapshot_publisher.environment.connection_status);
+            try std.testing.expect(sut.snapshot_publisher.last_error == null);
+        }
+    }
+}
+
 test "I/O modes control socket creation, attachment, and descriptor handoff" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Probe = struct {
         endpoint: api.ExtendedEndpoint,
         endpoint_list: [4]api.ExtendedEndpoint = undefined,
-        daemon_io: net.Connection.DaemonIO,
+        daemon_io: std.meta.Tag(net.Connection.DaemonIO),
         sync_establish: bool,
         daemon: *Daemon = undefined,
         startup_reachability_pending: bool = false,
@@ -717,17 +854,13 @@ test "I/O modes control socket creation, attachment, and descriptor handoff" {
         established_tun: ?io.TunDescriptor = null,
         controller: mock_mod.MockTunnelController = .{},
         link_attached: bool = false,
-        link_port: u16 = 0,
-        tun_fd: io.FileDescriptor = undefined,
         socket_connected: ?bool = null,
-        remote: ?net.RemoteDescriptor = null,
+        peer: ?io.SocketEndpoint = null,
         start_count: usize = 0,
         startup_count_reports: usize = 0,
         commit_count: usize = 0,
         commit_error: ?net.ConnectionStartError = null,
-        tun_cleanup_count: usize = 0,
         rebind_count: usize = 0,
-        recreate_tun: bool = false,
         fn endpoints(raw: *anyopaque) ?[]const api.ExtendedEndpoint {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return &self.endpoint_list;
@@ -737,16 +870,22 @@ test "I/O modes control socket creation, attachment, and descriptor handoff" {
             self.endpoint_list = .{ self.endpoint, self.endpoint, self.endpoint, self.endpoint };
             self.events = sb.events;
             self.profile = sb.profile;
-            return .{ .ptr = self, .vtable = &vtable, .daemon_io = self.daemon_io };
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+                .daemon_io = if (self.daemon_io == .connection) .{ .connection = .{ .refresh = .{ .rebind = rebind }, .commit = commit } } else test_looper,
+            };
         }
         fn start(raw: *anyopaque, remote: net.RemoteDescriptor) net.ConnectionStartError!net.Connection.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
             std.debug.assert(daemon.testing.isCurrentThread(self.daemon.implementation.connection));
             self.start_count += 1;
-            self.remote = remote;
-            self.link_attached = self.daemon.implementation.connection.looper.isLinkAttached();
-            self.link_port = if (remote.link) |link| (link.localAddress() catch return error.UnableToStart).port else 0;
-            if (self.daemon_io == .looper) return .failed;
+            self.link_attached = self.daemon.implementation.connection.looper.isAttached(.link);
+            if (self.daemon_io == .looper) {
+                self.peer = remote.endpoint;
+                return .failed;
+            }
+            std.debug.assert(remote.endpoint == null);
             const info = api.TunnelRemoteInfoWrapper{
                 .profile = self.profile.*,
                 .original_module_id = source.net_connection.activeConnectionModule(self.profile).?.id(),
@@ -782,19 +921,14 @@ test "I/O modes control socket creation, attachment, and descriptor handoff" {
             if (self.commit_error) |err| return err;
             self.established_tun = tun;
         }
-        fn rebind(raw: *anyopaque, remote: net.RemoteDescriptor, tun: ?net.TunDescriptor) net.ConnectionStartError!bool {
+        fn rebind(raw: *anyopaque, tun: net.TunDescriptor) net.ConnectionStartError!bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             std.debug.assert(self.established_tun != null);
-            if (self.remote.?.link) |link| link.cleanup();
-            self.remote = remote;
-            std.debug.assert((tun != null) == self.recreate_tun);
-            if (tun) |descriptor| {
-                self.established_tun.?.cleanup();
-                self.established_tun = descriptor;
-            }
+            self.established_tun.?.cleanup();
+            self.established_tun = tun;
             self.rebind_count += 1;
             // Requests arriving during the handoff must also be coalesced.
-            self.events.emit(.{ .needs_rebind = null });
+            self.events.emit(.{ .needs_rebind = .{ .profile = self.profile.* } });
             return true;
         }
         fn betterPath(raw: *anyopaque) void {
@@ -804,9 +938,8 @@ test "I/O modes control socket creation, attachment, and descriptor handoff" {
             var info = api.TunnelRemoteInfoWrapper{ .profile = self.profile.* };
             info = info.clone(std.testing.allocator) catch unreachable;
             defer info.deinit(std.testing.allocator);
-            const payload: ?api.TunnelRemoteInfoWrapper = if (self.recreate_tun) info else null;
-            events.emit(.{ .needs_rebind = payload });
-            events.emit(.{ .needs_rebind = payload });
+            events.emit(.{ .needs_rebind = info });
+            events.emit(.{ .needs_rebind = info });
         }
         fn networkChange(raw: *anyopaque, _: net.ReachabilityInfo) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -819,54 +952,25 @@ test "I/O modes control socket creation, attachment, and descriptor handoff" {
         }
         fn stop(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.daemon_io != .looper) {
-                if (self.remote) |remote| if (remote.link) |link| link.cleanup();
-                self.remote = null;
-                if (self.established_tun) |tun| tun.cleanup();
-                self.established_tun = null;
-            }
+            if (self.established_tun) |tun| tun.cleanup();
+            self.established_tun = null;
         }
-        fn socket(raw: ?*anyopaque, allocator: std.mem.Allocator, endpoint: ?api.ExtendedEndpoint, port: u16, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
+        fn socket(raw: ?*anyopaque, allocator: std.mem.Allocator, endpoint: ?api.ExtendedEndpoint, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.socket_connected = endpoint != null;
             // The factory probe records the requested mode; use a real local UDP
             // descriptor so daemon attachment and cleanup also execute.
-            const wrapper = try io.SocketWrapper.create(allocator, null, .{ .port = port }) orelse return error.LinkNotActive;
-            return wrapper.linkDescriptor();
+            const wrapper = try io.SocketWrapper.create(allocator, null, .{}) orelse return error.LinkNotActive;
+            const link = wrapper.linkDescriptor();
+            errdefer link.cleanup();
+            const address = link.localAddress() catch return error.LinkNotActive;
+            std.debug.assert(address.port != 0);
+            return link;
         }
-        fn setTunnel(raw: ?*anyopaque, info: api.TunnelRemoteInfoWrapper) net.TunnelController.Error!*io.TunWrapper {
-            const controller: *mock_mod.MockTunnelController = @ptrCast(@alignCast(raw.?));
-            const self: *@This() = @fieldParentPtr("controller", controller);
-            const tun = try controller.interface().setTunnelSettings(info);
-            // Borrow the link fd when present; a handed-off mock TUN needs no native fd.
-            tun.test_descriptor = .{ .fd = self.tun_fd, .io = .{ .mock = .{ .ptr = self, .vtable = &tun_vtable } } };
-            return tun;
-        }
-        fn read(_: *anyopaque, _: []u8) io.Error!?usize {
-            return error.WouldBlock;
-        }
-        fn write(_: *anyopaque, data: []const u8, offset: usize) io.Error!usize {
-            return data.len - offset;
-        }
-        fn cleanup(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.tun_cleanup_count += 1;
-        }
-        fn lastError(_: *anyopaque) c_int {
-            return 0;
-        }
-        const tun_vtable = source.net_io_posix.POSIXInterface.Mock.VTable{
-            .read = read,
-            .write = write,
-            .cleanup = cleanup,
-            .last_error_code = lastError,
-        };
         const vtable = blk: {
             var table = FailingStartConnection.vtable;
             table.endpoints = endpoints;
             table.start = start;
-            table.commit = commit;
-            table.rebind = rebind;
             table.better_path = betterPath;
             table.network_change = networkChange;
             table.stop = stop;
@@ -878,43 +982,32 @@ test "I/O modes control socket creation, attachment, and descriptor handoff" {
         };
     };
     const allocator = std.testing.allocator;
-    const scenarios = [_]struct { mode: net.Connection.DaemonIO, sync_establish: bool = true, recreate_tun: bool = false, err: ?net.ConnectionStartError = null }{
-        .{ .mode = .none },
-        .{ .mode = .link },
+    const scenarios = [_]struct { mode: std.meta.Tag(net.Connection.DaemonIO), sync_establish: bool = true, err: ?net.ConnectionStartError = null }{
+        .{ .mode = .connection },
         .{ .mode = .looper },
-        .{ .mode = .none, .recreate_tun = true },
-        .{ .mode = .link, .recreate_tun = true },
-        .{ .mode = .none, .sync_establish = false },
-        .{ .mode = .link, .sync_establish = false },
-        .{ .mode = .none, .sync_establish = false, .err = error.UnableToStart },
-        .{ .mode = .link, .sync_establish = false, .err = error.OutOfMemory },
-        .{ .mode = .none, .err = error.UnableToStart },
-        .{ .mode = .link, .err = error.UnableToStart },
-        .{ .mode = .none, .err = error.OutOfMemory },
-        .{ .mode = .link, .err = error.OutOfMemory },
+        .{ .mode = .connection, .sync_establish = false },
+        .{ .mode = .connection, .sync_establish = false, .err = error.UnableToStart },
+        .{ .mode = .connection, .err = error.UnableToStart },
+        .{ .mode = .connection, .err = error.OutOfMemory },
     };
-    for ([_]api.IPSocketType{ .udp, .udp4, .udp6, .tcp, .tcp4, .tcp6 }) |proto| {
-        for (scenarios) |scenario| {
-            const daemon_io = scenario.mode;
-            const commit_error = scenario.err;
-            for ([_]bool{ true, false }) |connect_udp| {
-                var probe = Probe{ .recreate_tun = scenario.recreate_tun, .daemon_io = daemon_io, .sync_establish = scenario.sync_establish, .commit_error = commit_error, .endpoint = api.ExtendedEndpoint.init(if (proto == .udp6 or proto == .tcp6) "::1" else "127.0.0.1", .init(proto, 1194)).? };
-                var tun_pipe: [2]std.c.fd_t = undefined;
-                if (std.c.pipe(&tun_pipe) != 0) return error.PipeFailed;
-                defer _ = std.c.close(tun_pipe[0]);
-                defer _ = std.c.close(tun_pipe[1]);
-                probe.tun_fd = tun_pipe[0];
+    for (scenarios) |scenario| {
+        const daemon_io = scenario.mode;
+        const commit_error = scenario.err;
+        // Only looper mode opens a socket.
+        const protocols: []const api.IPSocketType = if (daemon_io == .looper) &.{ .udp, .udp4, .udp6, .tcp, .tcp4, .tcp6 } else &.{.udp};
+        const udp_options: []const bool = if (daemon_io == .looper) &.{ true, false } else &.{false};
+        for (protocols) |proto| {
+            for (udp_options) |connect_udp| {
+                var probe = Probe{ .daemon_io = daemon_io, .sync_establish = scenario.sync_establish, .commit_error = commit_error, .endpoint = api.ExtendedEndpoint.init(if (proto == .udp6 or proto == .tcp6) "::1" else "127.0.0.1", .init(proto, 1194)).? };
                 var registry = try net.ConnectionRegistry.init(allocator, &.{.{ .ptr = &probe, .vtable = &Probe.implementation }});
                 defer registry.deinit(allocator);
                 var profile = try api.Profile.parse(allocator, mock_mod.connectionProfileJson());
                 defer profile.deinit(allocator);
-                var controller_table = probe.controller.interface().vtable.*;
-                controller_table.set_tunnel_settings = Probe.setTunnel;
                 var monitor = mock_mod.MockNetworkMonitor{};
                 var factory_table = mock_mod.noopSocketFactory().vtable.*;
                 factory_table.create = Probe.socket;
                 const sut = try Daemon.create(allocator, &profile, .{
-                    .objects = .{ .registry = &registry, .controller = .{ .ptr = &probe.controller, .vtable = &controller_table }, .resolver = mock_mod.noopDNSResolver(), .factory = .{ .ptr = &probe, .vtable = &factory_table }, .monitor = monitor.interface() },
+                    .objects = .{ .registry = &registry, .controller = probe.controller.interface(), .resolver = mock_mod.noopDNSResolver(), .factory = .{ .ptr = &probe, .vtable = &factory_table }, .monitor = monitor.interface() },
                     .options = .{ .connection_options = .{ .connect_udp = connect_udp }, .reconnection_delay_ms = 60_000, .events = .{ .ctx = &probe, .status = Probe.status, .last_error = Probe.lastErrorEvent, .data_count = Probe.reportDataCount, .remove_key = Probe.remove } },
                 });
                 defer sut.destroy();
@@ -925,16 +1018,25 @@ test "I/O modes control socket creation, attachment, and descriptor handoff" {
                 try std.testing.expectError(error.AlreadyStarted, sut.start());
                 try waitForConnectionRequest(sut.implementation.connection);
                 try std.testing.expectError(error.AlreadyStarted, sut.start());
-                if (scenario.sync_establish and daemon_io != .looper) {
+                try std.testing.expectEqual(daemon_io == .looper, probe.link_attached);
+                if (daemon_io == .looper) {
+                    const peer = probe.peer orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(proto, peer.type);
+                    try std.testing.expectEqual(@as(u16, 1194), peer.address.port);
+                    try std.testing.expectEqual(connect_udp or peer.plainSocketType() == .tcp, probe.socket_connected.?);
+                    try std.testing.expectEqual(@as(usize, 0), probe.startup_count_reports);
+                    continue;
+                }
+                try std.testing.expect(probe.socket_connected == null);
+                if (scenario.sync_establish) {
                     try std.testing.expect(probe.startup_reachability_saw_commit);
                 }
-                try std.testing.expectEqual(@as(usize, if (daemon_io != .looper and commit_error == null) 1 else 0), probe.startup_count_reports);
+                try std.testing.expectEqual(@as(usize, if (commit_error == null) 1 else 0), probe.startup_count_reports);
                 if (commit_error) |err| {
                     try std.testing.expectEqual(@as(u64, 0), sut.snapshot_publisher.environment.data_count.received);
                     try std.testing.expectEqual(@as(usize, 1), probe.commit_count);
-                    try std.testing.expectEqual(@as(usize, 1), probe.tun_cleanup_count);
+                    try std.testing.expectEqual(@as(usize, 1), probe.controller.tun.cleanups);
                     try std.testing.expect(probe.established_tun == null);
-                    try std.testing.expect(probe.remote == null);
                     try std.testing.expectEqual(api.ConnectionStatus.disconnected, sut.snapshot_publisher.environment.connection_status);
                     try std.testing.expectEqual(daemon.testing.codeForDaemonStartError(err), sut.snapshot_publisher.last_error.?.code);
                     for (sut.test_status_history[0..sut.test_status_count]) |status| {
@@ -942,173 +1044,116 @@ test "I/O modes control socket creation, attachment, and descriptor handoff" {
                     }
                     continue;
                 }
-                try std.testing.expectEqual(daemon_io == .looper, probe.link_attached);
-                if (daemon_io == .none) {
-                    try std.testing.expect(probe.remote.?.link == null);
-                    try std.testing.expect(probe.remote.?.endpoint == null);
-                    try std.testing.expectEqual(@as(u16, 0), probe.link_port);
-                    try std.testing.expect(probe.socket_connected == null);
-                } else {
-                    try std.testing.expect(probe.link_port != 0);
-                }
-                if (daemon_io != .looper) {
-                    const owner = sut.implementation.connection;
-                    try std.testing.expectEqual(api.ConnectionStatus.connected, sut.snapshot_publisher.environment.connection_status);
-                    try std.testing.expectEqual(@as(u64, 123), sut.snapshot_publisher.environment.data_count.received);
-                    try std.testing.expectEqual(@as(u64, 456), sut.snapshot_publisher.environment.data_count.sent);
-                    try std.testing.expect(probe.established_tun != null);
-                    try std.testing.expect(!owner.looper.isLinkAttached() and !owner.looper.isTunAttached());
-                }
-                if (daemon_io != .none) {
-                    const peer = probe.remote.?.endpoint.?;
-                    try std.testing.expectEqual(proto, peer.type);
-                    try std.testing.expectEqual(@as(u16, 1194), peer.address.port);
-                    try std.testing.expectEqual(connect_udp or peer.plainSocketType() == .tcp, probe.socket_connected.?);
-                    if (!probe.socket_connected.?) try std.testing.expect(probe.remote.?.local_port != 0);
-                }
-                if (daemon_io != .looper) {
-                    const owner = sut.implementation.connection;
-                    const tun = probe.established_tun.?;
-                    try daemon.testing.perform(owner, .onBetterPath);
-                    // Duplicate queued requests and requests during handoff share one rebind.
-                    try waitForConnectionRequest(sut.implementation.connection);
-                    try std.testing.expectError(error.AlreadyStarted, sut.start());
-                    try waitForRebind(owner, &probe, 1);
-                    try std.testing.expectEqual(@as(usize, 1), probe.rebind_count);
-                    try daemon.testing.perform(owner, .{ .onReachability = .{ .reachable = true } });
-                    try waitForConnectionRequest(sut.implementation.connection);
-                    try std.testing.expectError(error.AlreadyStarted, sut.start());
-                    try waitForRebind(owner, &probe, 2);
-                    try std.testing.expectEqual(@as(usize, 2), probe.rebind_count);
-                    if (daemon_io == .none) {
-                        try std.testing.expect(probe.remote.?.link == null);
-                        try std.testing.expect(probe.socket_connected == null);
-                    }
-                    try std.testing.expectEqual(@as(usize, 1), probe.start_count);
-                    try std.testing.expectEqual(@as(usize, 1), probe.commit_count);
-                    try std.testing.expectEqual(@as(usize, if (scenario.recreate_tun) 3 else 1), probe.controller.set_tunnel_settings_count);
-                    try std.testing.expectEqual(@as(usize, if (scenario.recreate_tun) 2 else 0), probe.tun_cleanup_count);
-                    try std.testing.expectEqual(tun.fd, probe.established_tun.?.fd);
-                    try std.testing.expectEqual(api.ConnectionStatus.connected, sut.snapshot_publisher.environment.connection_status);
-                    if (scenario.recreate_tun) {
-                        try daemon.testing.onLoop(owner, &probe, struct {
-                            fn run(_: anytype, value: *Probe) daemon.Error!void {
-                                value.controller.set_tunnel_settings_error = error.TunNotAvailable;
-                                Probe.betterPath(value);
+                const owner = sut.implementation.connection;
+                try std.testing.expectEqual(api.ConnectionStatus.connected, sut.snapshot_publisher.environment.connection_status);
+                try std.testing.expectEqual(@as(u64, 123), sut.snapshot_publisher.environment.data_count.received);
+                try std.testing.expectEqual(@as(u64, 456), sut.snapshot_publisher.environment.data_count.sent);
+                try std.testing.expect(probe.established_tun != null);
+                try std.testing.expect(!owner.looper.isAttached(.link) and !owner.looper.isAttached(.tun));
+                const tun = probe.established_tun.?;
+                try daemon.testing.perform(owner, .onBetterPath);
+                // Duplicate queued requests and requests during handoff share one rebind.
+                try waitForConnectionRequest(sut.implementation.connection);
+                try std.testing.expectError(error.AlreadyStarted, sut.start());
+                try waitForRebind(owner, &probe, 1);
+                try std.testing.expectEqual(@as(usize, 1), probe.rebind_count);
+                try daemon.testing.perform(owner, .{ .onReachability = .{ .reachable = true } });
+                try waitForConnectionRequest(sut.implementation.connection);
+                try std.testing.expectError(error.AlreadyStarted, sut.start());
+                try waitForRebind(owner, &probe, 2);
+                try std.testing.expectEqual(@as(usize, 2), probe.rebind_count);
+                try std.testing.expect(probe.socket_connected == null);
+                try std.testing.expectEqual(@as(usize, 1), probe.start_count);
+                try std.testing.expectEqual(@as(usize, 1), probe.commit_count);
+                try std.testing.expectEqual(@as(usize, 3), probe.controller.set_tunnel_settings_count);
+                try std.testing.expectEqual(@as(usize, 2), probe.controller.tun.cleanups);
+                try std.testing.expectEqual(tun.fd, probe.established_tun.?.fd);
+                try std.testing.expectEqual(api.ConnectionStatus.connected, sut.snapshot_publisher.environment.connection_status);
+                if (scenario.sync_establish) {
+                    try daemon.testing.onLoop(owner, &probe, struct {
+                        fn run(_: anytype, value: *Probe) daemon.Error!void {
+                            value.controller.set_tunnel_settings_error = error.TunNotAvailable;
+                            Probe.betterPath(value);
+                        }
+                    }.run);
+                    const deadline = core.monotonicNs() + 2 * std.time.ns_per_s;
+                    while (core.monotonicNs() < deadline) {
+                        var failed = false;
+                        try daemon.testing.onLoop(owner, &failed, struct {
+                            fn run(loop: anytype, out: *bool) daemon.Error!void {
+                                out.* = loop.daemon.snapshot_publisher.last_error != null;
                             }
                         }.run);
-                        const deadline = core.monotonicNs() + 2 * std.time.ns_per_s;
-                        while (core.monotonicNs() < deadline) {
-                            var failed = false;
-                            try daemon.testing.onLoop(owner, &failed, struct {
-                                fn run(loop: anytype, out: *bool) daemon.Error!void {
-                                    out.* = loop.daemon.snapshot_publisher.last_error != null;
-                                }
-                            }.run);
-                            if (failed) break;
-                            core.sleepMs(1);
-                        }
-                        try std.testing.expectEqual(@as(usize, 4), probe.controller.set_tunnel_settings_count);
-                        try std.testing.expectEqual(@as(usize, 2), probe.rebind_count);
-                        try std.testing.expectEqual(@as(usize, 3), probe.tun_cleanup_count);
-                        try std.testing.expect(probe.established_tun == null);
-                        try std.testing.expect(probe.remote == null);
-                        try std.testing.expectEqual(api.ConnectionStatus.disconnected, sut.snapshot_publisher.environment.connection_status);
-                        try std.testing.expectEqual(api.PartoutErrorCode.tunNotAvailable, sut.snapshot_publisher.last_error.?.code);
+                        if (failed) break;
+                        core.sleepMs(1);
                     }
+                    try std.testing.expectEqual(@as(usize, 4), probe.controller.set_tunnel_settings_count);
+                    try std.testing.expectEqual(@as(usize, 2), probe.rebind_count);
+                    try std.testing.expectEqual(@as(usize, 3), probe.controller.tun.cleanups);
+                    try std.testing.expect(probe.established_tun == null);
+                    try std.testing.expectEqual(api.ConnectionStatus.disconnected, sut.snapshot_publisher.environment.connection_status);
+                    try std.testing.expectEqual(api.PartoutErrorCode.tunNotAvailable, sut.snapshot_publisher.last_error.?.code);
                 }
                 sut.stop();
                 try std.testing.expect(probe.established_tun == null);
-                if (daemon_io != .looper) {
-                    try std.testing.expectEqual(@as(usize, if (scenario.recreate_tun) 3 else 1), probe.tun_cleanup_count);
-                }
+                try std.testing.expectEqual(@as(usize, 3), probe.controller.tun.cleanups);
             }
         }
     }
 }
 
-test "looper owns TUN across startup and optional rebind replacement" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
+test "looper owns TUN across startup and rebind replacement" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Probe = struct {
         events: net.Connection.Events = undefined,
         daemon: *Daemon = undefined,
         profile: *const api.Profile = undefined,
         allocator: std.mem.Allocator = undefined,
-        tun_fd: io.FileDescriptor,
         controller: mock_mod.MockTunnelController = .{},
-        recreate_tun: bool = false,
         rebind_count: usize = 0,
-        tun_cleanup_count: usize = 0,
 
         fn create(raw: ?*anyopaque, allocator: std.mem.Allocator, _: net.ConnectionModule, sb: net.Sandbox) net.ConnectionCreateError!net.Connection {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.events = sb.events;
             self.profile = sb.profile;
             self.allocator = allocator;
-            return .{ .ptr = self, .vtable = &vtable, .daemon_io = .looper };
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+                .daemon_io = .{ .looper = .{
+                    .refresh = .{ .rebind = rebind },
+                    .submit_packets = pauseReads,
+                    .io_failed = ignoreFailure,
+                } },
+            };
         }
         fn start(raw: *anyopaque, _: net.RemoteDescriptor) net.ConnectionStartError!net.Connection.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const info = api.TunnelRemoteInfoWrapper{ .profile = self.profile.* };
             return .{ .established = .{ .info = info.clone(self.allocator) catch return error.OutOfMemory } };
         }
-        fn commit(_: *anyopaque, _: io.TunDescriptor) net.ConnectionStartError!void {
-            @panic("looper-owned TUN must not be committed to the connection");
-        }
-        fn rebind(raw: *anyopaque, remote: net.RemoteDescriptor, tun: ?io.TunDescriptor) net.ConnectionStartError!bool {
+        fn rebind(raw: *anyopaque, remote: net.RemoteDescriptor) net.ConnectionStartError!bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const looper = self.daemon.implementation.connection.looper;
-            std.debug.assert(looper.isLinkAttached() and looper.isTunAttached());
-            std.debug.assert(remote.link != null);
-            std.debug.assert((tun != null) == self.recreate_tun);
-            if (tun) |descriptor| std.debug.assert(descriptor.fd == self.tun_fd);
-            // Replacing TUN releases its predecessor before borrowing the new one.
-            std.debug.assert(self.tun_cleanup_count == @intFromBool(self.recreate_tun));
+            std.debug.assert(looper.isAttached(.link) and looper.isAttached(.tun));
+            std.debug.assert(remote.endpoint == null);
+            // The looper releases the previous TUN before notifying the protocol.
+            std.debug.assert(self.controller.tun.cleanups == 1);
             self.rebind_count += 1;
             return true;
         }
         fn betterPath(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const events = self.events;
-            events.emit(.{ .needs_rebind = if (self.recreate_tun) .{ .profile = self.profile.* } else null });
+            events.emit(.{ .needs_rebind = .{ .profile = self.profile.* } });
         }
-        fn socket(_: ?*anyopaque, allocator: std.mem.Allocator, _: ?api.ExtendedEndpoint, port: u16, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
-            const wrapper = try io.SocketWrapper.create(allocator, null, .{ .port = port }) orelse return error.LinkNotActive;
+        fn socket(_: ?*anyopaque, allocator: std.mem.Allocator, _: ?api.ExtendedEndpoint, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
+            const wrapper = try io.SocketWrapper.create(allocator, null, .{}) orelse return error.LinkNotActive;
             return wrapper.linkDescriptor();
         }
-        fn setTunnel(raw: ?*anyopaque, info: api.TunnelRemoteInfoWrapper) net.TunnelController.Error!*io.TunWrapper {
-            const controller: *mock_mod.MockTunnelController = @ptrCast(@alignCast(raw.?));
-            const self: *@This() = @fieldParentPtr("controller", controller);
-            const tun = try controller.interface().setTunnelSettings(info);
-            tun.test_descriptor = .{ .fd = self.tun_fd, .io = .{ .mock = .{ .ptr = self, .vtable = &tun_vtable } } };
-            return tun;
-        }
-        fn read(_: *anyopaque, _: []u8) io.Error!?usize {
-            return error.WouldBlock;
-        }
-        fn write(_: *anyopaque, data: []const u8, offset: usize) io.Error!usize {
-            return data.len - offset;
-        }
-        fn cleanup(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.tun_cleanup_count += 1;
-        }
-        fn lastError(_: *anyopaque) c_int {
-            return 0;
-        }
-        const tun_vtable = source.net_io_posix.POSIXInterface.Mock.VTable{
-            .read = read,
-            .write = write,
-            .cleanup = cleanup,
-            .last_error_code = lastError,
-        };
         const vtable = blk: {
             var table = FailingStartConnection.vtable;
             table.start = start;
-            table.commit = commit;
-            table.rebind = rebind;
             table.better_path = betterPath;
             break :blk table;
         };
@@ -1118,24 +1163,18 @@ test "looper owns TUN across startup and optional rebind replacement" {
         };
     };
     const allocator = std.testing.allocator;
-    var tun_pipe: [2]std.c.fd_t = undefined;
-    if (std.c.pipe(&tun_pipe) != 0) return error.PipeFailed;
-    defer _ = std.c.close(tun_pipe[0]);
-    defer _ = std.c.close(tun_pipe[1]);
-    var probe = Probe{ .tun_fd = tun_pipe[0] };
+    var probe = Probe{};
     var registry = try net.ConnectionRegistry.init(allocator, &.{.{ .ptr = &probe, .vtable = &Probe.implementation }});
     defer registry.deinit(allocator);
     var profile = try api.Profile.parse(allocator, mock_mod.connectionProfileJson());
     defer profile.deinit(allocator);
-    var controller_table = probe.controller.interface().vtable.*;
-    controller_table.set_tunnel_settings = Probe.setTunnel;
     var factory_table = mock_mod.noopSocketFactory().vtable.*;
     factory_table.create = Probe.socket;
     var monitor = mock_mod.MockNetworkMonitor{};
     const sut = try Daemon.create(allocator, &profile, .{
         .objects = .{
             .registry = &registry,
-            .controller = .{ .ptr = &probe.controller, .vtable = &controller_table },
+            .controller = probe.controller.interface(),
             .resolver = mock_mod.noopDNSResolver(),
             .factory = .{ .vtable = &factory_table },
             .monitor = monitor.interface(),
@@ -1150,27 +1189,17 @@ test "looper owns TUN across startup and optional rebind replacement" {
     try waitForConnectionRequest(owner);
     try std.testing.expectEqual(api.ConnectionStatus.connected, sut.snapshot_publisher.environment.connection_status);
     try std.testing.expectEqual(@as(usize, 1), probe.controller.set_tunnel_settings_count);
-    for ([_]bool{ false, true }, 1..) |recreate, expected| {
-        try daemon.testing.onLoop(owner, recreate, struct {
-            fn run(loop: anytype, value: bool) daemon.Error!void {
-                const context: *Probe = @ptrCast(@alignCast(loop.connection.?.ptr));
-                context.recreate_tun = value;
-            }
-        }.run);
-        try daemon.testing.perform(owner, .onBetterPath);
-        try waitForRebind(owner, &probe, expected);
-        try std.testing.expectEqual(@as(usize, 1) + @intFromBool(recreate), probe.controller.set_tunnel_settings_count);
-        try std.testing.expectEqual(@as(usize, @intFromBool(recreate)), probe.tun_cleanup_count);
-        try std.testing.expectEqual(api.ConnectionStatus.connected, sut.snapshot_publisher.environment.connection_status);
-    }
+    try daemon.testing.perform(owner, .onBetterPath);
+    try waitForRebind(owner, &probe, 1);
+    try std.testing.expectEqual(@as(usize, 2), probe.controller.set_tunnel_settings_count);
+    try std.testing.expectEqual(@as(usize, 1), probe.controller.tun.cleanups);
+    try std.testing.expectEqual(api.ConnectionStatus.connected, sut.snapshot_publisher.environment.connection_status);
     sut.stop();
-    try std.testing.expectEqual(@as(usize, 2), probe.tun_cleanup_count);
-    try std.testing.expect(!owner.looper.isLinkAttached() and !owner.looper.isTunAttached());
+    try std.testing.expectEqual(@as(usize, 2), probe.controller.tun.cleanups);
+    try std.testing.expect(!owner.looper.isAttached(.link) and !owner.looper.isAttached(.tun));
 }
 
 test "needs_rebind restarts sessions without reporting a failure" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Probe = struct {
         events: net.Connection.Events = undefined,
@@ -1181,7 +1210,7 @@ test "needs_rebind restarts sessions without reporting a failure" {
         fn create(raw: ?*anyopaque, _: std.mem.Allocator, _: net.ConnectionModule, sb: net.Sandbox) net.ConnectionCreateError!net.Connection {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.events = sb.events;
-            return .{ .ptr = raw.?, .vtable = &vtable, .daemon_io = .none };
+            return .{ .ptr = raw.?, .vtable = &vtable, .daemon_io = test_connection };
         }
         fn start(raw: *anyopaque, _: net.RemoteDescriptor) net.ConnectionStartError!net.Connection.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1268,19 +1297,17 @@ test "needs_rebind restarts sessions without reporting a failure" {
     }
 }
 
-test "daemon-created link is released on failed start or rebind" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
+test "looper releases attached descriptors on failed start or rebind" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Scenario = enum { start_false, start_error, rebind_false, rebind_error };
     const Probe = struct {
         events: net.Connection.Events = undefined,
         scenario: Scenario,
+        profile: *const api.Profile = undefined,
         socket_count: usize = 0,
         start_count: usize = 0,
         rebind_count: usize = 0,
         last_fd: io.FileDescriptor = undefined,
-        remote: ?net.RemoteDescriptor = null,
         const endpoint_list = [_]api.ExtendedEndpoint{
             api.ExtendedEndpoint.init("127.0.0.1", .init(.udp, 1194)).?,
             api.ExtendedEndpoint.init("127.0.0.1", .init(.udp, 1195)).?,
@@ -1292,23 +1319,29 @@ test "daemon-created link is released on failed start or rebind" {
         fn create(raw: ?*anyopaque, _: std.mem.Allocator, _: net.ConnectionModule, sb: net.Sandbox) net.ConnectionCreateError!net.Connection {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.events = sb.events;
-            return .{ .ptr = self, .vtable = &vtable, .daemon_io = .link };
+            self.profile = sb.profile;
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+                .daemon_io = .{ .looper = .{
+                    .refresh = .{ .rebind = rebind },
+                    .submit_packets = pauseReads,
+                    .io_failed = ignoreFailure,
+                } },
+            };
         }
-        fn start(raw: *anyopaque, remote: net.RemoteDescriptor) net.ConnectionStartError!net.Connection.StartResult {
+        fn start(raw: *anyopaque, _: net.RemoteDescriptor) net.ConnectionStartError!net.Connection.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.start_count += 1;
-            self.remote = remote;
             return switch (self.scenario) {
                 .start_false => .failed,
                 .start_error => error.UnableToStart,
                 else => .started,
             };
         }
-        fn rebind(raw: *anyopaque, remote: net.RemoteDescriptor, tun: ?net.TunDescriptor) net.ConnectionStartError!bool {
+        fn rebind(raw: *anyopaque, remote: net.RemoteDescriptor) net.ConnectionStartError!bool {
+            std.debug.assert(remote.endpoint.?.address.port == 1195);
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.remote.?.link.?.cleanup();
-            self.remote = remote;
-            std.debug.assert(tun == null);
             self.rebind_count += 1;
             return switch (self.scenario) {
                 .rebind_false => false,
@@ -1316,22 +1349,14 @@ test "daemon-created link is released on failed start or rebind" {
                 else => true,
             };
         }
-        fn destroy(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.remote) |remote| remote.link.?.cleanup();
-            self.remote = null;
-        }
-        fn stop(raw: *anyopaque) void {
-            destroy(raw);
-        }
         fn betterPath(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const events = self.events;
-            events.emit(.{ .needs_rebind = null });
+            events.emit(.{ .needs_rebind = .{ .profile = self.profile.* } });
         }
-        fn socket(raw: ?*anyopaque, allocator: std.mem.Allocator, _: ?api.ExtendedEndpoint, port: u16, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
+        fn socket(raw: ?*anyopaque, allocator: std.mem.Allocator, _: ?api.ExtendedEndpoint, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const wrapper = try io.SocketWrapper.create(allocator, null, .{ .port = port }) orelse return error.LinkNotActive;
+            const wrapper = try io.SocketWrapper.create(allocator, null, .{}) orelse return error.LinkNotActive;
             const descriptor = wrapper.linkDescriptor();
             self.last_fd = descriptor.fd;
             self.socket_count += 1;
@@ -1341,9 +1366,6 @@ test "daemon-created link is released on failed start or rebind" {
             var value = FailingStartConnection.vtable;
             value.endpoints = endpoints;
             value.start = start;
-            value.rebind = rebind;
-            value.stop = stop;
-            value.destroy = destroy;
             value.better_path = betterPath;
             break :blk value;
         };
@@ -1385,14 +1407,12 @@ test "daemon-created link is released on failed start or rebind" {
         try std.testing.expectEqual(@as(usize, if (refresh) 2 else 1), probe.socket_count);
         try std.testing.expectEqual(@as(usize, 1), probe.start_count);
         try std.testing.expectEqual(@as(usize, if (scenario == .rebind_false or scenario == .rebind_error) 1 else 0), probe.rebind_count);
-        try std.testing.expect(probe.remote == null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(refresh)), controller.tun.cleanups);
         try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(probe.last_fd, std.c.F.GETFD));
     }
 }
 
 test "event loop flushes graceful shutdown and finalizes terminal failure on its thread" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Atomic = std.atomic.Value(usize);
     const Probe = struct {
@@ -1420,7 +1440,11 @@ test "event loop flushes graceful shutdown and finalizes terminal failure on its
             self.writer = sb.writer.?;
             self.timer = .{};
             _ = self.created.fetchAdd(1, .release);
-            return .{ .ptr = self, .vtable = &vtable, .daemon_io = .looper };
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+                .daemon_io = .{ .looper = .{ .refresh = .restart, .submit_packets = submit, .io_failed = ignoreFailure } },
+            };
         }
         fn endpoints(_: *anyopaque) ?[]const api.ExtendedEndpoint {
             const list = struct {
@@ -1431,7 +1455,7 @@ test "event loop flushes graceful shutdown and finalizes terminal failure on its
         fn start(raw: *anyopaque, _: net.RemoteDescriptor) net.ConnectionStartError!net.Connection.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.onActor();
-            std.debug.assert(self.daemon.implementation.connection.looper.isLinkAttached());
+            std.debug.assert(self.daemon.implementation.connection.looper.isAttached(.link));
             self.starts += 1;
             // The retry timer must reattach LINK outside the looper callback.
             if (self.starts == 1) return .failed;
@@ -1473,7 +1497,7 @@ test "event loop flushes graceful shutdown and finalizes terminal failure on its
         fn stop(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.onActor();
-            std.debug.assert(!self.daemon.implementation.connection.looper.isLinkAttached());
+            std.debug.assert(!self.daemon.implementation.connection.looper.isAttached(.link));
             self.stopped += 1;
         }
         fn destroy(raw: *anyopaque) void {
@@ -1481,34 +1505,27 @@ test "event loop flushes graceful shutdown and finalizes terminal failure on its
             self.onActor();
             self.destroyed += 1;
         }
-        fn socket(raw: ?*anyopaque, _: std.mem.Allocator, _: ?api.ExtendedEndpoint, _: u16, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
+        fn socket(raw: ?*anyopaque, _: std.mem.Allocator, _: ?api.ExtendedEndpoint, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             std.debug.assert(!daemon.testing.isCurrentThread(self.daemon.implementation.connection));
-            return .{ .fd = self.fd, .io = .{ .mock = .{ .ptr = self, .vtable = &io_vtable } } };
+            return test_helpers.pipeDescriptor(self);
         }
-        fn read(raw: *anyopaque, data: []u8) io.Error!?usize {
-            const self: *@This() = @ptrCast(@alignCast(raw));
+        pub fn read(self: *@This(), data: []u8) c_int {
             self.onActor();
             const count = std.c.read(self.fd, data.ptr, data.len);
-            if (count < 0) return error.WouldBlock;
+            if (count < 0) return source.ffi.io.PPIOErrorWouldBlock;
             return @intCast(count);
         }
-        fn write(raw: *anyopaque, data: []const u8, offset: usize) io.Error!usize {
-            const self: *@This() = @ptrCast(@alignCast(raw));
+        pub fn write(self: *@This(), data: []const u8) c_int {
             self.onActor();
-            const remaining = data[offset..];
-            @memcpy(self.output[self.output_len..][0..remaining.len], remaining);
-            self.output_len += remaining.len;
+            @memcpy(self.output[self.output_len..][0..data.len], data);
+            self.output_len += data.len;
             _ = self.writes.fetchAdd(1, .release);
-            return remaining.len;
+            return @intCast(data.len);
         }
-        fn cleanup(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
+        pub fn cleanup(self: *@This()) void {
             self.onActor();
             self.cleaned += 1;
-        }
-        fn code(_: *anyopaque) c_int {
-            return 0;
         }
         fn wait(value: *const Atomic, expected: usize) !void {
             const deadline = core.monotonicNs() + 5 * std.time.ns_per_s;
@@ -1517,17 +1534,10 @@ test "event loop flushes graceful shutdown and finalizes terminal failure on its
                 core.sleepMs(1);
             }
         }
-        const io_vtable = source.net_io_posix.POSIXInterface.Mock.VTable{
-            .read = read,
-            .write = write,
-            .cleanup = cleanup,
-            .last_error_code = code,
-        };
         const vtable = blk: {
             var table = FailingStartConnection.vtable;
             table.endpoints = endpoints;
             table.start = start;
-            table.submit_packets = submit;
             table.better_path = terminate;
             table.shutdown = shutdown;
             table.stop = stop;
@@ -1682,10 +1692,7 @@ fn waitForExit(owner: anytype) !void {
     return error.Timeout;
 }
 
-test "stop waits for terminal submission failure before immediate destruction" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
+test "stop waits for actor shutdown before immediate destruction" {
     const Probe = struct {
         entered: std.atomic.Value(bool) = .init(false),
         released: std.atomic.Value(bool) = .init(false),
@@ -1770,7 +1777,7 @@ test "stop waits for terminal submission failure before immediate destruction" {
                 core.sleepMs(1);
             }
         }
-        daemon.testing.onReceivePacketsFailed(owner);
+        daemon.testing.shutdown(owner);
         if (!stop_already_queued) stopper = try std.Thread.spawn(.{}, Probe.stopper, .{ sut, &probe });
         while (!probe.stop_entered.load(.acquire)) {
             if (core.monotonicNs() >= deadline) return error.Timeout;
@@ -1787,7 +1794,7 @@ test "stop waits for terminal submission failure before immediate destruction" {
         try std.testing.expect(!probe.returned_before_exit);
         try std.testing.expect(probe.reentrant_stop_returned);
         try std.testing.expect(sut.state == .stopped);
-        try std.testing.expectEqual(@as(usize, 1), controller.cancel_count);
+        try std.testing.expectEqual(@as(usize, 0), controller.cancel_count);
         // Match partout_daemon_stop(): destroy immediately, without waitForExit.
         sut.destroy();
         destroyed = true;
@@ -1795,8 +1802,6 @@ test "stop waits for terminal submission failure before immediate destruction" {
 }
 
 test "event loop completes pending performs and releases discarded payloads on shutdown" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var connection = FailingStartConnection{};
@@ -1896,11 +1901,14 @@ test "event loop completes pending performs and releases discarded payloads on s
     try std.testing.expectEqual(@as(usize, 0), controller.cancel_count);
     try std.testing.expectError(error.Closed, daemon.testing.resumeGate(owner));
     try std.testing.expectError(error.Closed, daemon.testing.schedule(owner, .onBetterPath));
+    try std.testing.expectError(error.Closed, daemon.testing.onLoop(owner, {}, struct {
+        fn run(_: anytype, _: void) daemon.Error!void {
+            unreachable;
+        }
+    }.run));
 }
 
 test "terminal protocol failure pauses retries and honors cancellation policy" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     for ([_]bool{ false, true }) |cancels| {
@@ -1941,23 +1949,24 @@ test "terminal protocol failure pauses retries and honors cancellation policy" {
         sut.hold();
         try std.testing.expect(sut.state == .stopped);
         try std.testing.expectEqualStrings("tlsFailure", sut.snapshot_publisher.last_error.?.sub_code.?);
+        sut.stop();
+        try std.testing.expectEqual(api.openVPNErrorPair(.tlsFailure).code, recorder.last_error_code.?);
     }
 }
 
 test "worker preserves loop progress and rejects stale preparation results" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Stage = enum { dns, socket };
     const Ending = enum { stop, shutdown, replace, replace_failed, queued_stop, preparation_failed, network_changed, better_path };
     const Probe = struct {
         stage: Stage,
         fail_first: bool,
+        expect_released_before_retry: bool,
         daemon: *Daemon = undefined,
         allocator: std.mem.Allocator = undefined,
         source_endpoints: ?[]api.ExtendedEndpoint = null,
-        tun_fd: io.FileDescriptor,
-        link_fd: io.FileDescriptor,
+        tun: mock_mod.MockTun = .{},
+        fd: io.FileDescriptor,
         entered: std.atomic.Value(bool) = .init(false),
         released: std.atomic.Value(bool) = .init(false),
         dns_calls: std.atomic.Value(usize) = .init(0),
@@ -1983,12 +1992,13 @@ test "worker preserves loop progress and rejects stale preparation results" {
             std.debug.assert(std.mem.eql(u8, address, "127.0.0.1"));
             return allocator.dupe(u8, address);
         }
-        fn socket(raw: ?*anyopaque, _: std.mem.Allocator, _: ?api.ExtendedEndpoint, _: u16, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
+        fn socket(raw: ?*anyopaque, _: std.mem.Allocator, _: ?api.ExtendedEndpoint, _: ?io.ReachabilityInfo, _: c_int) net.SocketFactory.Error!io.LinkDescriptor {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             const first = self.socket_calls.fetchAdd(1, .acq_rel) == 0;
+            if (!first and self.expect_released_before_retry) std.debug.assert(self.cleaned.load(.acquire) == 1);
             if (first and self.stage == .socket) self.block();
             if (first and self.fail_first) return error.LinkNotActive;
-            return .{ .fd = self.link_fd, .io = .{ .mock = .{ .ptr = self, .vtable = &link_io } } };
+            return test_helpers.pipeDescriptor(self);
         }
         fn endpoints(raw: *anyopaque) ?[]const api.ExtendedEndpoint {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -2003,7 +2013,7 @@ test "worker preserves loop progress and rejects stale preparation results" {
             list[1] = try api.ExtendedEndpoint.init("127.0.0.1", .init(.udp, 1195)).?.clone(allocator);
             self.source_endpoints = list;
             self.allocator = allocator;
-            return .{ .ptr = self, .vtable = &connection_vtable, .daemon_io = .looper };
+            return .{ .ptr = self, .vtable = &connection_vtable, .daemon_io = test_looper };
         }
         fn destroy(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -2022,43 +2032,20 @@ test "worker preserves loop progress and rejects stale preparation results" {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = self.ticks.fetchAdd(1, .release);
         }
-        fn read(raw: *anyopaque, data: []u8) io.Error!?usize {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            const count = std.c.read(self.tun_fd, data.ptr, data.len);
-            if (count < 0) return error.WouldBlock;
-            return @intCast(count);
-        }
         fn readPackets(raw: ?*anyopaque, packets: io.Packets, _: ?[]const io.SocketAddress) anyerror!io.ReadAction {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = self.reads.fetchAdd(packets.len, .release);
             return .pause;
         }
-        fn cleanup(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
+        pub fn cleanup(self: *@This()) void {
             _ = self.cleaned.fetchAdd(1, .release);
         }
-        fn noCleanup(_: *anyopaque) void {}
-        fn noRead(_: *anyopaque, _: []u8) io.Error!?usize {
-            return error.WouldBlock;
+        pub fn read(_: *@This(), _: []u8) c_int {
+            return source.ffi.io.PPIOErrorWouldBlock;
         }
-        fn write(_: *anyopaque, data: []const u8, offset: usize) io.Error!usize {
-            return data.len - offset;
+        pub fn write(_: *@This(), data: []const u8) c_int {
+            return @intCast(data.len);
         }
-        fn code(_: *anyopaque) c_int {
-            return 0;
-        }
-        const tun_io = source.net_io_posix.POSIXInterface.Mock.VTable{
-            .read = read,
-            .write = write,
-            .cleanup = noCleanup,
-            .last_error_code = code,
-        };
-        const link_io = blk: {
-            var table = tun_io;
-            table.read = noRead;
-            table.cleanup = cleanup;
-            break :blk table;
-        };
         const connection_vtable = blk: {
             var table = FailingStartConnection.vtable;
             table.endpoints = endpoints;
@@ -2079,17 +2066,16 @@ test "worker preserves loop progress and rejects stale preparation results" {
     };
     for ([_]Stage{ .dns, .socket }) |stage| {
         for ([_]Ending{ .stop, .shutdown, .replace, .replace_failed, .queued_stop, .preparation_failed, .network_changed, .better_path }) |ending| {
-            var tun_fds: [2]std.c.fd_t = undefined;
             var link_fds: [2]std.c.fd_t = undefined;
-            try std.testing.expectEqual(0, std.c.pipe(&tun_fds));
-            defer _ = std.c.close(tun_fds[0]);
-            defer _ = std.c.close(tun_fds[1]);
             try std.testing.expectEqual(0, std.c.pipe(&link_fds));
             defer _ = std.c.close(link_fds[0]);
             defer _ = std.c.close(link_fds[1]);
-            const flags = std.c.fcntl(tun_fds[0], std.c.F.GETFL, @as(c_int, 0));
-            try std.testing.expect(std.c.fcntl(tun_fds[0], std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) >= 0);
-            var probe = Probe{ .stage = stage, .fail_first = ending == .replace_failed or ending == .preparation_failed, .tun_fd = tun_fds[0], .link_fd = link_fds[0] };
+            var probe = Probe{
+                .stage = stage,
+                .fail_first = ending == .replace_failed or ending == .preparation_failed,
+                .expect_released_before_retry = ending == .network_changed or ending == .better_path,
+                .fd = link_fds[0],
+            };
             const allocator = std.testing.allocator;
             var registry = try net.ConnectionRegistry.init(allocator, &.{.{ .ptr = &probe, .vtable = &Probe.implementation }});
             defer registry.deinit(allocator);
@@ -2127,16 +2113,16 @@ test "worker preserves loop progress and rejects stale preparation results" {
             try daemon.testing.onLoop(owner, &probe, struct {
                 fn run(loop: anytype, state: *Probe) daemon.Error!void {
                     state.preparation_status = state.daemon.snapshot_publisher.environment.connection_status;
-                    std.debug.assert(!loop.looper.isLinkAttached());
+                    std.debug.assert(!loop.looper.isAttached(.link));
                     loop.looper.attach(.{
-                        .pair = .{ .tun = .{ .fd = state.tun_fd, .io = .{ .mock = .{ .ptr = state, .vtable = &Probe.tun_io } } } },
+                        .pair = .{ .tun = state.tun.descriptor() catch return error.LooperFailure },
                         .on_read = .{ .context = state, .callback = Probe.readPackets },
                     }) catch return error.LooperFailure;
                     loop.looper.scheduleTimer(&state.timer, 1, .{ .context = state, .callback = Probe.tick }) catch return error.LooperFailure;
                 }
             }.run);
             try std.testing.expectEqual(api.ConnectionStatus.connecting, probe.preparation_status);
-            try std.testing.expectEqual(@as(isize, 1), std.c.write(tun_fds[1], "x", 1));
+            try std.testing.expect(probe.tun.send("x"));
             while (probe.ticks.load(.acquire) == 0 or probe.reads.load(.acquire) == 0) {
                 if (core.monotonicNs() >= deadline) return error.Timeout;
                 core.sleepMs(1);
@@ -2186,8 +2172,6 @@ test "worker preserves loop progress and rejects stale preparation results" {
 }
 
 test "connection worker rolls back endpoint and thread allocations" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const Fixture = struct {
         const endpoints = [_]api.ExtendedEndpoint{
             api.ExtendedEndpoint.init("192.0.2.1", .init(.udp, 1194)).?,
@@ -2210,7 +2194,6 @@ test "connection worker rolls back endpoint and thread allocations" {
             try std.testing.expectError(error.Closed, worker.submit(.{
                 .request_id = 1,
                 .action = .start,
-                .local_port = 0,
                 .reachability = null,
                 .connect_udp = true,
                 .dns_timeout = 1,
@@ -2222,9 +2205,6 @@ test "connection worker rolls back endpoint and thread allocations" {
 }
 
 test "daemon yields to timers between mailbox batches on every platform" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
     const Probe = struct {
         connection: FailingStartConnection = .{},
         writer: net.ConnectionWriter = undefined,
@@ -2235,7 +2215,7 @@ test "daemon yields to timers between mailbox batches on every platform" {
         fn create(raw: ?*anyopaque, _: std.mem.Allocator, _: net.ConnectionModule, sb: net.Sandbox) net.ConnectionCreateError!net.Connection {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.writer = sb.writer.?;
-            return .{ .ptr = &self.connection, .vtable = &vtable, .daemon_io = .none };
+            return .{ .ptr = &self.connection, .vtable = &vtable, .daemon_io = test_connection };
         }
 
         fn betterPath(raw: *anyopaque) void {
@@ -2251,7 +2231,7 @@ test "daemon yields to timers between mailbox batches on every platform" {
         }
 
         fn flood(owner: anytype, _: void) daemon.Error!void {
-            for (0..owner.looper.mailbox_job_limit + 1) |_| try daemon.testing.schedule(owner, .onBetterPath);
+            for (0..owner.looper.options.max_read_count + 1) |_| try daemon.testing.schedule(owner, .onBetterPath);
         }
 
         fn barrier(_: anytype, _: void) daemon.Error!void {}
@@ -2291,53 +2271,21 @@ test "daemon yields to timers between mailbox batches on every platform" {
     try daemon.testing.onLoop(owner, {}, Probe.flood);
     try daemon.testing.onLoop(owner, {}, Probe.barrier);
     try daemon.testing.onLoop(owner, {}, Probe.barrier);
-    try std.testing.expectEqual(owner.looper.mailbox_job_limit + 1, probe.calls);
+    try std.testing.expectEqual(owner.looper.options.max_read_count + 1, probe.calls);
     try std.testing.expect(probe.calls_at_timer.? > 0);
     try std.testing.expect(probe.calls_at_timer.? < probe.calls);
 }
 
-test "Windows native input preserves mailbox behavior and submission OOM terminates the actor" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (comptime builtin.os.tag != .windows or !source.windows_enabled) return error.SkipZigTest;
-    const c = source.ffi.io;
+test "TUN input reaches the actor in owned batches without per-packet allocations" {
     const Probe = struct {
-        callback: c.windows_receive = null,
-        callback_context: ?*anyopaque = null,
-        capability: c.windows_transport = undefined,
+        producer: mock_mod.MockTun = .{},
         actor: std.Thread.Id = 0,
         reads: usize = 0,
         failures: usize = 0,
-        code: ?i32 = null,
         bytes: [16]u8 = undefined,
         length: usize = 0,
         on_actor: bool = true,
-        pause_next: bool = false,
-        looper: *Looper = undefined,
-        measure_timer: bool = false,
-        reads_at_timer: ?usize = null,
-
-        fn subscribe(raw: ?*anyopaque, callback: c.windows_receive, context: ?*anyopaque) callconv(.c) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.callback = callback;
-            self.callback_context = context;
-            return true;
-        }
-        fn release(raw: ?*anyopaque) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.callback = null;
-            self.callback_context = null;
-        }
-        fn resumeReads(_: ?*anyopaque) callconv(.c) bool {
-            return true;
-        }
-        fn stop(_: ?*anyopaque) callconv(.c) void {}
-        fn write(_: ?*anyopaque, _: [*c]const u8, _: usize, _: [*c]const c.windows_address) callconv(.c) i32 {
-            return 0;
-        }
-        fn address(_: ?*anyopaque, _: [*c]c.windows_address) callconv(.c) bool {
-            return false;
-        }
+        batch_size: usize = 0,
 
         fn read(raw: ?*anyopaque, packets: io.Packets, _: ?[]const io.SocketAddress) anyerror!io.ReadAction {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -2345,31 +2293,22 @@ test "Windows native input preserves mailbox behavior and submission OOM termina
             self.length = packets[0].len;
             @memcpy(self.bytes[0..self.length], packets[0]);
             self.reads += 1;
-            if (self.measure_timer) {
-                self.measure_timer = false;
-                var timer: io.Timer = .{};
-                try self.looper.scheduleTimer(&timer, 0, .{ .context = self, .callback = timerFired });
-            }
-            if (self.pause_next) {
-                self.pause_next = false;
-                return .pause;
-            }
+            self.batch_size = packets.len;
             return if (self.reads == 1) .pause else .keep;
         }
-        fn failed(raw: ?*anyopaque, failure: io.Failure) void {
+        fn failed(raw: ?*anyopaque, _: io.Failure) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.on_actor = self.on_actor and std.Thread.getCurrentId() == self.actor;
             self.failures += 1;
-            self.code = failure.io.code;
         }
         fn attach(owner: anytype, self: *@This()) daemon.Error!void {
             self.actor = std.Thread.getCurrentId();
-            self.looper = owner.looper;
-            if (owner.looper.isTunAttached()) owner.looper.detach(.tun) catch return error.LooperFailure;
-            const wrapper = try io.TunWrapper.create(std.testing.allocator, @ptrCast(&self.capability));
+            if (owner.looper.isAttached(.tun)) owner.looper.detach(.tun) catch return error.LooperFailure;
+            self.producer = .{};
+            const wrapper = try self.producer.wrap(std.testing.allocator);
             errdefer wrapper.destroy();
             owner.looper.attach(.{
-                .pair = .{ .tun = wrapper },
+                .pair = .{ .tun = wrapper.tunDescriptor() catch return error.LooperFailure },
                 .on_read = .{ .context = self, .callback = read },
                 .on_failure = .{ .context = self, .callback = failed },
             }) catch return error.LooperFailure;
@@ -2379,142 +2318,62 @@ test "Windows native input preserves mailbox behavior and submission OOM termina
             owner.looper.resumeReading(.tun) catch return error.LooperFailure;
         }
 
-        // Simulate receipts already admitted before a pause or replacement.
-        fn queue(owner: anytype, receipt: Looper.PacketReceipt) daemon.Error!void {
-            var owned = receipt;
-            owned.bytes = try owner.daemon.allocator.dupe(u8, receipt.bytes);
-            errdefer owner.daemon.allocator.free(owned.bytes);
-            try daemon.testing.schedule(owner, .{ .onPacketsReceived = owned });
+        fn burst(_: anytype, self: *@This()) daemon.Error!void {
+            var bytes = "first".*;
+            _ = self.producer.send(&bytes);
+            @memset(&bytes, 'x');
+            _ = self.producer.send("second");
         }
 
-        fn burst(owner: anytype, self: *@This()) daemon.Error!void {
-            self.pause_next = true;
-            const generation = owner.looper.impl.attachments[@backingInt(io.Side.tun)].generation;
-            for ([_][]const u8{ "first", "second", "third" }) |bytes| {
-                try queue(owner, .{ .side = .tun, .generation = generation, .bytes = bytes });
-            }
-        }
-
-        fn timerFired(raw: ?*anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.reads_at_timer = self.reads;
-        }
-
-        fn flood(owner: anytype, self: *@This()) daemon.Error!void {
-            self.measure_timer = true;
-            const generation = owner.looper.impl.attachments[@backingInt(io.Side.tun)].generation;
-            for (0..owner.looper.impl.max_read_count + 1) |_| {
-                try queue(owner, .{ .side = .tun, .generation = generation, .bytes = "load" });
-            }
+        fn replace(owner: anytype, self: *@This()) daemon.Error!void {
+            _ = self.producer.send("stale");
+            try attach(owner, self);
         }
     };
-    for ([_]?usize{ null, 0, 1 }) |oom_offset| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-        const allocator = failing.allocator();
-        var profile = try api.Profile.parse(std.testing.allocator, mock_mod.connectionProfileJson());
-        defer profile.deinit(std.testing.allocator);
-        var connection = FailingStartConnection{};
-        var registry = try net.ConnectionRegistry.init(std.testing.allocator, &.{connection.implementation()});
-        defer registry.deinit(std.testing.allocator);
-        var controller = mock_mod.MockTunnelController{};
-        var monitor = mock_mod.MockNetworkMonitor{ .reachable = false };
-        var probe = Probe{};
-        probe.capability = .{
-            .context = &probe,
-            .release = Probe.release,
-            .subscribe = Probe.subscribe,
-            .@"resume" = Probe.resumeReads,
-            .stop = Probe.stop,
-            .write = Probe.write,
-            .local_address = Probe.address,
-            .unconnected = false,
-        };
-        const sut = try Daemon.create(allocator, &profile, .{
-            .objects = .{
-                .registry = &registry,
-                .controller = controller.interface(),
-                .resolver = mock_mod.noopDNSResolver(),
-                .factory = mock_mod.noopSocketFactory(),
-                .monitor = monitor.interface(),
-            },
-            .options = .{ .starts_immediately = false, .cancels_unrecoverable = false },
-        });
-        defer sut.destroy();
-        const owner = sut.implementation.connection;
-        try sut.start();
-        defer sut.stop();
-        try cancelGateTimer(owner);
-        try daemon.testing.onLoop(owner, &probe, Probe.attach);
-        var packet = "original".*;
-        try std.testing.expect(probe.callback.?(probe.callback_context, &packet, packet.len, null, 0));
-        @memset(&packet, 'x');
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try std.testing.expectEqualStrings("original", probe.bytes[0..probe.length]);
-        try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = failing.allocator();
+    var profile = try api.Profile.parse(std.testing.allocator, mock_mod.connectionProfileJson());
+    defer profile.deinit(std.testing.allocator);
+    var connection = FailingStartConnection{};
+    var registry = try net.ConnectionRegistry.init(std.testing.allocator, &.{connection.implementation()});
+    defer registry.deinit(std.testing.allocator);
+    var controller = mock_mod.MockTunnelController{};
+    var monitor = mock_mod.MockNetworkMonitor{ .reachable = false };
+    var probe = Probe{};
+    const sut = try Daemon.create(allocator, &profile, .{
+        .objects = .{
+            .registry = &registry,
+            .controller = controller.interface(),
+            .resolver = mock_mod.noopDNSResolver(),
+            .factory = mock_mod.noopSocketFactory(),
+            .monitor = monitor.interface(),
+        },
+        .options = .{ .starts_immediately = false, .cancels_unrecoverable = false },
+    });
+    defer sut.destroy();
+    const owner = sut.implementation.connection;
+    try sut.start();
+    defer sut.stop();
+    try cancelGateTimer(owner);
+    try daemon.testing.onLoop(owner, &probe, Probe.attach);
+    // Overwrite the producer buffer immediately after submission. The actor
+    // must read the original bytes without another allocation.
+    failing.fail_index = failing.alloc_index;
+    try daemon.testing.onLoop(owner, &probe, Probe.burst);
+    try daemon.testing.onLoop(owner, {}, Probe.barrier);
+    try std.testing.expectEqualStrings("first", probe.bytes[0..probe.length]);
+    try std.testing.expectEqual(@as(usize, 2), probe.batch_size);
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    try std.testing.expect(probe.producer.send("paused"));
+    try daemon.testing.onLoop(owner, {}, Probe.resumeInput);
+    try daemon.testing.onLoop(owner, {}, Probe.barrier);
+    try std.testing.expectEqualStrings("paused", probe.bytes[0..probe.length]);
+    try std.testing.expect(!failing.has_induced_failure);
+    failing.fail_index = std.math.maxInt(usize);
 
-        // Queue one in-flight packet while paused, then run a control past it.
-        const generation = owner.looper.impl.attachments[@backingInt(io.Side.tun)].generation;
-        try Probe.queue(owner, .{ .side = .tun, .generation = generation, .bytes = "pending" });
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try std.testing.expectEqual(@as(usize, 1), probe.reads);
-        try daemon.testing.onLoop(owner, {}, Probe.resumeInput);
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try std.testing.expectEqual(@as(usize, 2), probe.reads);
-        try std.testing.expectEqualStrings("pending", probe.bytes[0..probe.length]);
-
-        // A pause also applies to packets fetched in the same mailbox batch.
-        try daemon.testing.onLoop(owner, &probe, Probe.burst);
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try std.testing.expectEqual(@as(usize, 3), probe.reads);
-        try std.testing.expectEqualStrings("first", probe.bytes[0..probe.length]);
-        try daemon.testing.onLoop(owner, {}, Probe.resumeInput);
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try std.testing.expectEqual(@as(usize, 5), probe.reads);
-        try std.testing.expectEqualStrings("third", probe.bytes[0..probe.length]);
-
-        // A ready timer must run between mailbox packet batches, before all input drains.
-        const all_reads = probe.reads + owner.looper.impl.max_read_count + 1;
-        try daemon.testing.onLoop(owner, &probe, Probe.flood);
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try std.testing.expectEqual(all_reads, probe.reads);
-        try std.testing.expect(probe.reads_at_timer.? < all_reads);
-
-        try daemon.testing.onLoop(owner, &probe, Probe.attach);
-        try Probe.queue(owner, .{ .side = .tun, .generation = generation, .bytes = "stale", .code = -1 });
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try std.testing.expectEqual(@as(usize, 0), probe.failures);
-        try std.testing.expect(!probe.callback.?(probe.callback_context, null, 0, null, -123));
-        try daemon.testing.onLoop(owner, {}, Probe.barrier);
-        try std.testing.expectEqual(@as(?i32, -123), probe.code);
-
-        if (oom_offset) |offset| {
-            try daemon.testing.onLoop(owner, &probe, Probe.attach);
-            failing.fail_index = failing.alloc_index + offset;
-            try std.testing.expect(!probe.callback.?(probe.callback_context, "oom", 3, null, 0));
-            // Actor finalization and cancellation must work while allocation fails.
-            try waitForExit(owner);
-            try std.testing.expect(failing.has_induced_failure);
-            try std.testing.expect(owner.packet_receive_failed);
-            try std.testing.expect(!owner.is_running);
-            try std.testing.expect(sut.state == .stopped);
-            try std.testing.expectEqual(@as(usize, 1), controller.cancel_count);
-            try std.testing.expectEqual(@as(?api.PartoutErrorCode, .ioFailure), controller.last_cancel_code);
-            try std.testing.expect(probe.callback == null);
-            try std.testing.expect(!owner.looper.isTunAttached());
-            try std.testing.expectEqual(@as(usize, 1), probe.failures);
-            try std.testing.expectEqual(@as(usize, 0), connection.start_count);
-            failing.fail_index = std.math.maxInt(usize);
-            try std.testing.expectError(error.Closed, sut.start());
-            try std.testing.expectError(error.Closed, Probe.queue(owner, .{ .side = .tun, .generation = generation, .bytes = "rejected" }));
-        } else {
-            // Paused owned input must also be reclaimed when the mailbox closes.
-            const final_generation = owner.looper.impl.attachments[@backingInt(io.Side.tun)].generation;
-            try Probe.queue(owner, .{ .side = .tun, .generation = final_generation, .bytes = "shutdown" });
-            daemon.testing.shutdown(owner);
-            try std.testing.expectError(error.Closed, Probe.queue(owner, .{ .side = .tun, .generation = final_generation, .bytes = "rejected" }));
-            try waitForExit(owner);
-        }
-        try std.testing.expect(probe.on_actor);
-    }
+    try daemon.testing.onLoop(owner, &probe, Probe.replace);
+    try daemon.testing.onLoop(owner, {}, Probe.barrier);
+    try std.testing.expectEqual(@as(usize, 0), probe.failures);
+    try std.testing.expectEqual(@as(usize, 2), probe.reads);
+    try std.testing.expect(probe.on_actor);
 }

@@ -6,36 +6,21 @@
 
 #pragma once
 #include "conditionals.h"
+#include <partout_helpers.h>
 
 #include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __clang__
 #pragma clang assume_nonnull begin
-
-/* Logging counterpart of Swift pp_log. */
-
-typedef enum {
-    PPLogLevelFault,
-    PPLogLevelError,
-    PPLogLevelNotice,
-    PPLogLevelInfo,
-    PPLogLevelDebug
-} pp_log_level;
-
-/* This callback forwards to the logger from partout_init(). */
-// extern bool partout_log_enabled(void);
-extern void partout_log(pp_log_level level, const char *message);
-
-static inline
-void pp_clog(pp_log_level level, const char *message) {
-    partout_log(level, message);
-}
-
-void pp_clog_v(pp_log_level level, const char *fmt, ...);
+#endif
 
 /* Use inline rather than #define to make available to Swift. */
 
@@ -43,22 +28,6 @@ static inline
 void pp_assert(bool condition) {
     assert(condition);
     (void)condition;
-}
-
-static inline
-void *pp_alloc(size_t size) {
-    void *memory = calloc(1, size);
-    if (!memory) {
-        pp_clog(PPLogLevelFault, "pp_alloc: malloc() call failed");
-        abort();
-    }
-    return memory;
-}
-
-static inline
-void pp_free(void *_Nullable ptr) {
-    if (!ptr) return;
-    free(ptr);
 }
 
 static inline
@@ -71,24 +40,25 @@ void pp_zero(void *ptr, size_t count) {
 }
 
 char *pp_dup(const char *str);
-FILE *_Nullable pp_fopen(const char *filename, const char *mode);
 
-/* Read a whole file into a string. */
-char *_Nullable pp_file_read(const char *rel_path, const char *_Nullable parent);
-
-/* Create a directory and any missing parents. Existing directories succeed. */
-bool pp_file_create_directory(const char *path);
-
-/* Return whether a path identifies a directory. */
-bool pp_file_is_directory(const char *path);
+#if PARTOUT_WINDOWS
+/* Convert UTF-8 to a heap-allocated UTF-16 string; release with pp_free(). */
+wchar_t *_Nullable pp_windows_string_create(const char *str);
+#endif
 
 /* Return seconds since the Unix epoch, or zero if unavailable. */
 uint32_t pp_time_unix_seconds(void);
+/* Buffer length for local HH:mm:ss, including the terminating NUL. */
+#define PP_TIME_LOCAL_HMS_LENGTH 9
+/* Writes PP_TIME_LOCAL_HMS_LENGTH bytes on success. */
+bool pp_time_local_hms(int64_t seconds, char * _Nonnull output);
 
 /* Report a fatal Zig error without pulling in Zig's default I/O backend. */
 void pp_panic(const char *message);
 
+#ifdef __clang__
 #pragma clang assume_nonnull end
+#endif
 
 /* Syscalls. */
 
@@ -96,7 +66,9 @@ extern const int PPIOErrorWouldBlock;
 extern const int PPIOErrorNoBufs;
 extern const int PPIOErrorNoSpace;
 
+#ifdef __clang__
 #pragma clang assume_nonnull begin
+#endif
 
 #if PARTOUT_WINDOWS
 
@@ -108,8 +80,9 @@ static inline pp_fd pp_fd_invalid(void) {
     return ((pp_fd)(void *)0);
 }
 
+/* Reject both NULL and INVALID_HANDLE_VALUE. */
 static inline bool pp_fd_is_valid(pp_fd fd) {
-    return (intptr_t)fd != -1;
+    return fd && (intptr_t)fd != -1;
 }
 
 #else
@@ -125,10 +98,17 @@ static inline bool pp_fd_is_valid(pp_fd fd) {
     return fd != -1;
 }
 
+#endif
+
+/* No-op on Windows; original_flags is left unchanged. */
 int pp_fd_set_nonblocking(pp_fd fd, int *_Nullable original_flags);
 
-#endif
+/* Initialize platform I/O for the lifetime of the core.
+ * Returns zero on success or a platform error code on failure. */
+int pp_io_init(void);
 
 int pp_io_last_error_binding(void);
 
+#ifdef __clang__
 #pragma clang assume_nonnull end
+#endif

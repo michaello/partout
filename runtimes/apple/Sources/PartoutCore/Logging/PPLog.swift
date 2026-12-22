@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: 2026 Davide De Rosa
+//
+// SPDX-License-Identifier: GPL-3.0
+
+extension LogContext {
+    public static let global = LogContext()
+}
+
+/// Logs to the context of a ``Profile``.
+public func pp_log_id(
+    _ profileId: Profile.ID?,
+    _ category: LoggerCategory,
+    _ level: LogLevel,
+    _ message: @autoclosure () -> String
+) {
+    let ctx = LogContext(category: category.rawValue, profileId: profileId)
+    pp_log(ctx, level, message())
+}
+
+/// Logs to the global context.
+public func pp_log_g(
+    _ category: LoggerCategory,
+    _ level: LogLevel,
+    _ message: @autoclosure () -> String
+) {
+    let ctx = LogContext(category: category.rawValue)
+    pp_log(ctx, level, message())
+}
+
+/// Logs to a specific context.
+public func pp_log(
+    _ ctx: LogContext,
+    _ level: LogLevel,
+    _ message: @autoclosure () -> String
+) {
+    PartoutLog.shared.append(level, context: ctx, message: message())
+}

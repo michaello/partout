@@ -1051,6 +1051,245 @@ pub const IPSocketType = enum {
 
 pub const JSONValue = RawJsonValue;
 
+pub const LogContext = struct {
+    category: ?[]const u8 = null,
+    profile_id: ?uuid.UUID = null,
+
+    pub fn parse(allocator: std.mem.Allocator, text: []const u8) DecodeError!LogContext {
+        return parseWithErrorInfo(allocator, text, null);
+    }
+
+    pub fn parseWithErrorInfo(allocator: std.mem.Allocator, text: []const u8, error_info: ?*JsonErrorInfo) DecodeError!LogContext {
+        resetJsonErrorInfo(error_info);
+        var parsed = try util.parseJsonValue(allocator, text);
+        defer parsed.deinit();
+        return parseValueWithErrorInfo(allocator, parsed.value, error_info);
+    }
+
+    pub fn parseValue(allocator: std.mem.Allocator, value: std.json.Value) DecodeError!LogContext {
+        return parseValueWithErrorInfo(allocator, value, null);
+    }
+
+    pub fn parseValueWithErrorInfo(allocator: std.mem.Allocator, value: std.json.Value, error_info: ?*JsonErrorInfo) DecodeError!LogContext {
+        resetJsonErrorInfo(error_info);
+        const object = objectValue(value) orelse return error.InvalidModel;
+        var result = LogContext{};
+        errdefer result.deinit(allocator);
+        result.category = try parseOptionalJsonField([]const u8, allocator, object, "category", error_info);
+        result.profile_id = try parseOptionalJsonField(uuid.UUID, allocator, object, "profileId", error_info);
+        return result;
+    }
+
+    pub fn clone(self: @This(), allocator: std.mem.Allocator) DecodeError!@This() {
+        const encoded = try util.encodeJsonValue(allocator, self);
+        defer allocator.free(encoded);
+        return parse(allocator, encoded);
+    }
+
+    pub fn deinit(self: *const @This(), allocator: std.mem.Allocator) void {
+        if (self.category) |*value| deinitJson([]const u8, allocator, value);
+        if (self.profile_id) |*value| deinitJson(uuid.UUID, allocator, value);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) JsonStringifyError!void {
+        try jw.beginObject();
+        if (self.category) |value| {
+            try jw.objectField("category");
+            try writeJson(jw, value);
+        }
+        if (self.profile_id) |value| {
+            try jw.objectField("profileId");
+            try writeJson(jw, value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const LogLevel = enum(i32) {
+    fault = 0,
+    @"error" = 1,
+    notice = 2,
+    info = 3,
+    debug = 4,
+
+    pub fn parseValue(_: std.mem.Allocator, value: std.json.Value) DecodeError!@This() {
+        const raw_value = try parseInteger(i32, value);
+        return parseFromRaw(raw_value) orelse error.UnsupportedModel;
+    }
+
+    pub fn parseFromRaw(raw_value: i32) ?@This() {
+        return switch (raw_value) {
+            0 => .fault,
+            1 => .@"error",
+            2 => .notice,
+            3 => .info,
+            4 => .debug,
+            else => null,
+        };
+    }
+
+    pub fn raw(self: @This()) i32 {
+        return switch (self) {
+            .fault => 0,
+            .@"error" => 1,
+            .notice => 2,
+            .info => 3,
+            .debug => 4,
+        };
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) JsonStringifyError!void {
+        try jw.write(self.raw());
+    }
+};
+
+pub const LogLine = struct {
+    context: ?LogContext = null,
+    level: LogLevel,
+    message: []const u8 = "",
+    timestamp_ms: i64 = 0,
+
+    pub fn parse(allocator: std.mem.Allocator, text: []const u8) DecodeError!LogLine {
+        return parseWithErrorInfo(allocator, text, null);
+    }
+
+    pub fn parseWithErrorInfo(allocator: std.mem.Allocator, text: []const u8, error_info: ?*JsonErrorInfo) DecodeError!LogLine {
+        resetJsonErrorInfo(error_info);
+        var parsed = try util.parseJsonValue(allocator, text);
+        defer parsed.deinit();
+        return parseValueWithErrorInfo(allocator, parsed.value, error_info);
+    }
+
+    pub fn parseValue(allocator: std.mem.Allocator, value: std.json.Value) DecodeError!LogLine {
+        return parseValueWithErrorInfo(allocator, value, null);
+    }
+
+    pub fn parseValueWithErrorInfo(allocator: std.mem.Allocator, value: std.json.Value, error_info: ?*JsonErrorInfo) DecodeError!LogLine {
+        resetJsonErrorInfo(error_info);
+        const object = objectValue(value) orelse return error.InvalidModel;
+        const explicit_1 = try parseJsonField(LogLevel, allocator, object, "level", error_info);
+        var owns_explicit_1 = true;
+        errdefer if (owns_explicit_1) deinitJson(LogLevel, allocator, &explicit_1);
+        var result = LogLine{
+            .level = explicit_1,
+        };
+        owns_explicit_1 = false;
+        errdefer result.deinit(allocator);
+        result.context = try parseOptionalJsonField(LogContext, allocator, object, "context", error_info);
+        result.message = try parseJsonField([]const u8, allocator, object, "message", error_info);
+        result.timestamp_ms = try parseJsonField(i64, allocator, object, "timestampMs", error_info);
+        return result;
+    }
+
+    pub fn clone(self: @This(), allocator: std.mem.Allocator) DecodeError!@This() {
+        const encoded = try util.encodeJsonValue(allocator, self);
+        defer allocator.free(encoded);
+        return parse(allocator, encoded);
+    }
+
+    pub fn deinit(self: *const @This(), allocator: std.mem.Allocator) void {
+        if (self.context) |*value| deinitJson(LogContext, allocator, value);
+        deinitJson(LogLevel, allocator, &self.level);
+        deinitJson([]const u8, allocator, &self.message);
+        deinitJson(i64, allocator, &self.timestamp_ms);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) JsonStringifyError!void {
+        try jw.beginObject();
+        if (self.context) |value| {
+            try jw.objectField("context");
+            try writeJson(jw, value);
+        }
+        try jw.objectField("level");
+        try writeJson(jw, self.level);
+        try jw.objectField("message");
+        try writeJson(jw, self.message);
+        try jw.objectField("timestampMs");
+        try writeJson(jw, self.timestamp_ms);
+        try jw.endObject();
+    }
+};
+
+pub const LogOptions = struct {
+    format: []const u8 = "",
+    max_level: LogLevel,
+    max_size: u64 = 0,
+    max_age: u64 = 0,
+    max_history_lines: u64 = 0,
+    max_history_bytes: u64 = 0,
+    max_pending_bytes: u64 = 0,
+
+    pub fn parse(allocator: std.mem.Allocator, text: []const u8) DecodeError!LogOptions {
+        return parseWithErrorInfo(allocator, text, null);
+    }
+
+    pub fn parseWithErrorInfo(allocator: std.mem.Allocator, text: []const u8, error_info: ?*JsonErrorInfo) DecodeError!LogOptions {
+        resetJsonErrorInfo(error_info);
+        var parsed = try util.parseJsonValue(allocator, text);
+        defer parsed.deinit();
+        return parseValueWithErrorInfo(allocator, parsed.value, error_info);
+    }
+
+    pub fn parseValue(allocator: std.mem.Allocator, value: std.json.Value) DecodeError!LogOptions {
+        return parseValueWithErrorInfo(allocator, value, null);
+    }
+
+    pub fn parseValueWithErrorInfo(allocator: std.mem.Allocator, value: std.json.Value, error_info: ?*JsonErrorInfo) DecodeError!LogOptions {
+        resetJsonErrorInfo(error_info);
+        const object = objectValue(value) orelse return error.InvalidModel;
+        const explicit_1 = try parseJsonField(LogLevel, allocator, object, "maxLevel", error_info);
+        var owns_explicit_1 = true;
+        errdefer if (owns_explicit_1) deinitJson(LogLevel, allocator, &explicit_1);
+        var result = LogOptions{
+            .max_level = explicit_1,
+        };
+        owns_explicit_1 = false;
+        errdefer result.deinit(allocator);
+        result.format = try parseJsonField([]const u8, allocator, object, "format", error_info);
+        result.max_size = try parseJsonField(u64, allocator, object, "maxSize", error_info);
+        result.max_age = try parseJsonField(u64, allocator, object, "maxAge", error_info);
+        result.max_history_lines = try parseJsonField(u64, allocator, object, "maxHistoryLines", error_info);
+        result.max_history_bytes = try parseJsonField(u64, allocator, object, "maxHistoryBytes", error_info);
+        result.max_pending_bytes = try parseJsonField(u64, allocator, object, "maxPendingBytes", error_info);
+        return result;
+    }
+
+    pub fn clone(self: @This(), allocator: std.mem.Allocator) DecodeError!@This() {
+        const encoded = try util.encodeJsonValue(allocator, self);
+        defer allocator.free(encoded);
+        return parse(allocator, encoded);
+    }
+
+    pub fn deinit(self: *const @This(), allocator: std.mem.Allocator) void {
+        deinitJson([]const u8, allocator, &self.format);
+        deinitJson(LogLevel, allocator, &self.max_level);
+        deinitJson(u64, allocator, &self.max_size);
+        deinitJson(u64, allocator, &self.max_age);
+        deinitJson(u64, allocator, &self.max_history_lines);
+        deinitJson(u64, allocator, &self.max_history_bytes);
+        deinitJson(u64, allocator, &self.max_pending_bytes);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) JsonStringifyError!void {
+        try jw.beginObject();
+        try jw.objectField("format");
+        try writeJson(jw, self.format);
+        try jw.objectField("maxLevel");
+        try writeJson(jw, self.max_level);
+        try jw.objectField("maxSize");
+        try writeJson(jw, self.max_size);
+        try jw.objectField("maxAge");
+        try writeJson(jw, self.max_age);
+        try jw.objectField("maxHistoryLines");
+        try writeJson(jw, self.max_history_lines);
+        try jw.objectField("maxHistoryBytes");
+        try writeJson(jw, self.max_history_bytes);
+        try jw.objectField("maxPendingBytes");
+        try writeJson(jw, self.max_pending_bytes);
+        try jw.endObject();
+    }
+};
+
 pub const ModuleType = enum {
     Custom,
     DNS,
@@ -2695,6 +2934,7 @@ pub const PartoutErrorCode = enum {
     openVPN,
     wireGuard,
     authentication,
+    conflict,
     crypto,
     decoding,
     dnsFailure,
@@ -2731,6 +2971,7 @@ pub const PartoutErrorCode = enum {
         if (std.mem.eql(u8, raw_value, "openVPN")) return .openVPN;
         if (std.mem.eql(u8, raw_value, "wireGuard")) return .wireGuard;
         if (std.mem.eql(u8, raw_value, "authentication")) return .authentication;
+        if (std.mem.eql(u8, raw_value, "conflict")) return .conflict;
         if (std.mem.eql(u8, raw_value, "crypto")) return .crypto;
         if (std.mem.eql(u8, raw_value, "decoding")) return .decoding;
         if (std.mem.eql(u8, raw_value, "dnsFailure")) return .dnsFailure;
@@ -2765,6 +3006,7 @@ pub const PartoutErrorCode = enum {
             .openVPN => "openVPN",
             .wireGuard => "wireGuard",
             .authentication => "authentication",
+            .conflict => "conflict",
             .crypto => "crypto",
             .decoding => "decoding",
             .dnsFailure => "dnsFailure",

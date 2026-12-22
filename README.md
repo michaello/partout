@@ -10,13 +10,9 @@
 
 _The easiest way to build cross-platform tunnel apps_.
 
-Partout (French: /paʁtu/) is a tunnel library that uses Zig and C at its core, plus Swift and Kotlin for the OS bindings. It provides VPN functionality through the [Network Extension][apple-ne] framework on Apple platforms, through [VpnService][android-vpnservice] on Android, and it partially works on Windows and Linux.
+Partout (French: /paʁtu/) is a tunnel library that uses Zig and C at its core, plus Swift and Kotlin for the OS bindings. It provides VPN functionality through the [Network Extension][apple-ne] framework on Apple platforms, through [VpnService][android-vpnservice] on Android, and it partially works on Windows and Linux. Windows has an experimental plug-in backend with packet I/O based on WinRT/C++.
 
 Partout is the backbone of [Passepartout][passepartout].
-
-Windows has an experimental [Windows VPN plug-in backend](cross/windows/README.md)
-with OpenVPN and WireGuard packet I/O. See its README for build requirements,
-transport ownership and current limitations.
 
 ## Usage
 
@@ -40,21 +36,24 @@ targets: [
 
 ### CMake
 
-CMake orchestrates the complete native build. It resolves the selected vendors,
-builds the Go bridge when WireGuard is enabled, and invokes Zig with feature settings
-and header paths. Zig always builds a static core archive. CMake links that
-archive and the selected backends into the final shared library on every platform.
-Native runtime targets link against `Partout::Partout`.
+CMake builds a shared C core (`partout.dll`, `libpartout.so`, or
+`libpartout.dylib`) and optional static C++ libraries, including WinRT and Wintun.
+Link `Partout::Partout` for the configured runtime, or `Partout::Core` for only
+the shared C ABI. The static targets are `Partout::CppRuntime`, `Partout::Models`,
+and `Partout::Platform` (POSIX, Wintun, or WinRT). WinRT exposes its C++ API
+through `<partout/winrt/VpnChannelRuntime.h>`. For POSIX or Wintun bindings, link
+`Partout::Platform` and include `<partout/platform.h>` to call
+`partout_daemon_bindings_set_platform()` outside the shared core.
+WinRT and Wintun use the same Windows core build.
+Android combines the Zig core and JNI runtime in `libpartout.so`.
+`PP_BUILD_LIBRARY=OFF` exposes only `Partout::Headers`.
 
 Dependencies are resolved from installed CMake packages first.
 Use `CMAKE_PREFIX_PATH`, `OpenSSL_DIR`, or `MbedTLS_DIR` to supply packages. During
 cross-compilation, supply packages built for the target platform; host packages
 are not searched implicitly. If a package is unavailable, set
-`PP_BUILD_VENDOR_PREBUILT_URL` to download the matching prebuilt archive. Existing
-Apple XCFrameworks can be supplied through `PP_BUILD_APPLE_PREBUILTS`.
-Downloaded packages and Apple slices are consumed in place, without copying them
-into the build output. These workflows work directly with CMake, including
-`add_subdirectory()`, without running a preparation script.
+`PP_BUILD_VENDOR_PREBUILT_URL` to download the matching prebuilt archive.
+These workflows support direct CMake builds, including `add_subdirectory()`.
 
 #### Requirements
 
@@ -66,9 +65,7 @@ into the build output. These workflows work directly with CMake, including
 
 Crypto dependencies come from system libraries or artifacts published by the [prebuilts][github-prebuilts] project.
 
-WireGuard builds require Go. CMake builds the local bridge in `src/wireguard/go`
-with the `partout-wg-go` target and passes its include and library directories to
-Zig. Windows uses `zig cc`; other platforms use the configured C compiler.
+WireGuard builds also require Go.
 
 #### Build
 
@@ -102,13 +99,6 @@ libraries and matching debug symbols into `PartoutNative.xcframework`. Omit
 `--full` to build only the active Xcode or host slice. `--crypto openssl,mbedtls`
 selects crypto backends (both by default); WireGuard is always enabled.
 
-Each Apple CMake configuration builds one `CMAKE_OSX_ARCHITECTURES` value.
-`PP_BUILD_APPLE_PREBUILTS` selects a local directory containing the vendor
-XCFrameworks and bypasses system libraries. CMake selects the matching platform
-slice. `PP_BUILD_APPLE_INSTALL_NAME` controls the linked library's install name;
-the packaging script sets it to `@rpath/PartoutNative.framework/PartoutNative`.
-
-
 For example, this will build Partout for release with a dependency on OpenSSL:
 
 ```shell
@@ -125,8 +115,11 @@ bin/linux-aarch64/partout/lib/libpartout.so
 # Android
 bin/android-aarch64/partout/lib/libpartout.so
 # Windows
-bin/windows-arm64/partout/bin/partout.dll
+bin/windows-arm64/partout/bin/Release/partout.dll
 ```
+
+Multi-config generators keep build outputs in `Debug` or `Release` subdirectories;
+installation still places libraries in the configured install destinations.
 
 Partout must be bundled with the enabled shared vendor libraries to work. Building for Android requires access to the Android NDK.
 
@@ -136,7 +129,7 @@ Check out `scripts/build.sh` and `scripts/build.ps1` for more details.
 
 ### Xcode
 
-There is an Xcode Demo in the `cross/apple` directory. Edit `Demo/Config.xcconfig` with your developer details. You must comply with all the capabilities and entitlements in the main app and the tunnel extension target.
+There is an Xcode Demo in the `runtimes/apple` directory. Edit `Demo/Config.xcconfig` with your developer details. You must comply with all the capabilities and entitlements in the main app and the tunnel extension target.
 
 Put your configuration files into `Demo/App/Files` with these names:
 

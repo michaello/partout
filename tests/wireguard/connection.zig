@@ -6,7 +6,6 @@ const std = @import("std");
 const loop_helpers = @import("../net/looper_test_helpers.zig");
 
 const source = @import("source");
-const NativeRuntime = @import("../native_runtime.zig").NativeRuntime;
 const mock = source.mock;
 const builtin = @import("builtin");
 
@@ -26,8 +25,6 @@ const AtomicBool = std.atomic.Value(bool);
 
 const ConnectionContext = connection.ConnectionContext;
 test "WireGuard connection builds UAPI configuration" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const allocator = std.testing.allocator;
     var configuration = try api.WireGuardConfiguration.parse(allocator,
         \\{"interface":{"privateKey":"SMy9zR0KUgqYqZ0pcyL3sJmJkmNkU8PA5mnr9nh3zUs=","addresses":["10.0.0.2/24"],"listenPort":51820},
@@ -52,8 +49,6 @@ test "WireGuard connection builds UAPI configuration" {
 }
 
 test "WireGuard connection builds tunnel info with IP and DNS modules" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const allocator = std.testing.allocator;
     var profile = try api.Profile.parse(allocator,
         \\{"version":2,"id":"00000000-0000-4000-8000-000000000000","name":"WireGuard","modules":[
@@ -119,8 +114,6 @@ test "WireGuard connection builds tunnel info with IP and DNS modules" {
 }
 
 test "WireGuard connection folds active IP and VPN DNS routes into every peer" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const allocator = std.testing.allocator;
     var profile = try api.Profile.parse(allocator,
         \\{"version":2,"id":"00000000-0000-4000-8000-000000000000","name":"WireGuard","modules":[
@@ -170,8 +163,6 @@ test "WireGuard connection folds active IP and VPN DNS routes into every peer" {
 }
 
 test "WireGuard connection parses runtime data count" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const data_count = uapi.parseRuntimeDataCount(
         \\public_key=abc
         \\rx_bytes=1234
@@ -182,14 +173,11 @@ test "WireGuard connection parses runtime data count" {
 }
 
 test "WireGuard connection erases backend activation errors at the generic boundary" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     var fake_backend = FakeBackend{ .fail_turn_on_number = 1 };
     defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
+    var context = ConnectionContext.init(fake_backend.backend());
     var factory = FakeSocketFactory{};
     var recorder = EventRecorder{};
     var tagged = try api.Profile.parse(allocator,
@@ -202,7 +190,7 @@ test "WireGuard connection erases backend activation errors at the generic bound
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
+    const created = try connection.createConnection(&context, allocator, module, .{
         .profile = &tagged,
         .events = recorder.events(),
         .resolver = mock.noopDNSResolver(),
@@ -218,14 +206,11 @@ test "WireGuard connection erases backend activation errors at the generic bound
 }
 
 test "WireGuard connection preserves allocator errors at the generic boundary" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     var fake_backend = FakeBackend{ .out_of_memory_turn_on_number = 1 };
     defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
+    var context = ConnectionContext.init(fake_backend.backend());
     var factory = FakeSocketFactory{};
     var recorder = EventRecorder{};
     var tagged = try api.Profile.parse(allocator,
@@ -238,7 +223,7 @@ test "WireGuard connection preserves allocator errors at the generic boundary" {
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
+    const created = try connection.createConnection(&context, allocator, module, .{
         .profile = &tagged,
         .events = recorder.events(),
         .resolver = mock.noopDNSResolver(),
@@ -252,42 +237,12 @@ test "WireGuard connection preserves allocator errors at the generic boundary" {
     try std.testing.expectEqual(@as(usize, 0), recorder.failure_count);
 }
 
-const OwnedDescriptor = struct {
-    cleanups: usize = 0,
-
-    fn descriptor(self: *@This()) io.LinkDescriptor {
-        return .{ .fd = -1, .io = .{ .mock = .{ .ptr = self, .vtable = &vtable } } };
-    }
-    fn cleanup(raw: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        self.cleanups += 1;
-    }
-    fn read(_: *anyopaque, _: []u8) io.Error!?usize {
-        return error.WouldBlock;
-    }
-    fn write(_: *anyopaque, bytes: []const u8, offset: usize) io.Error!usize {
-        return bytes.len - offset;
-    }
-    fn lastError(_: *anyopaque) c_int {
-        return 0;
-    }
-    const vtable = source.net_io_posix.POSIXInterface.Mock.VTable{
-        .read = read,
-        .write = write,
-        .cleanup = cleanup,
-        .last_error_code = lastError,
-    };
-};
-
 test "WireGuard data timer runs on its owner and cancels before stop" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     var fake_backend = FakeBackend{};
     defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
+    var context = ConnectionContext.init(fake_backend.backend());
     var factory = FakeSocketFactory{};
     var recorder = EventRecorder{};
     var tagged = try api.Profile.parse(allocator,
@@ -300,7 +255,7 @@ test "WireGuard data timer runs on its owner and cancels before stop" {
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
+    const created = try connection.createConnection(&context, allocator, module, .{
         .profile = &tagged,
         .events = recorder.events(),
         .resolver = mock.noopDNSResolver(),
@@ -312,24 +267,23 @@ test "WireGuard data timer runs on its owner and cancels before stop" {
     defer created.destroy();
 
     try std.testing.expectEqual(@as(u32, 1), connection.testing.dataCountIntervalMs(created));
-    try std.testing.expect(try startConnection(created));
+    try startConnection(created);
     // Startup reports immediately, before the owner polls its first timer.
     try std.testing.expectEqual(@as(usize, 1), recorder.data_count_reports);
     try std.testing.expectEqual(@as(u64, 10), recorder.data_count.received);
     try std.testing.expectEqual(@as(u64, 20), recorder.data_count.sent);
     const initial_reports = recorder.data_count_reports;
-    try std.testing.expect(try loop_helpers.poll(&environment.looper, 20));
-    try std.testing.expectEqual(initial_reports + 1, recorder.data_count_reports);
+    try loop_helpers.expectTimerCount(environment.looper, &recorder.data_count_reports, initial_reports + 1);
     try std.testing.expectEqual(std.Thread.getCurrentId(), recorder.data_count_thread.?);
     // A fired timer schedules the next report on the same loop.
-    try std.testing.expect(try loop_helpers.poll(&environment.looper, 20));
-    try std.testing.expectEqual(initial_reports + 2, recorder.data_count_reports);
+    try loop_helpers.expectTimerCount(environment.looper, &recorder.data_count_reports, initial_reports + 2);
     created.stop();
     const stopped_reports = recorder.data_count_reports;
-    try std.testing.expect(try loop_helpers.poll(&environment.looper, 5));
+    core.sleepMs(5);
+    try std.testing.expect(try loop_helpers.poll(environment.looper, 0));
     try std.testing.expectEqual(stopped_reports, recorder.data_count_reports);
 
-    try std.testing.expectEqual(@as(usize, 0), factory.configure_sockets_count);
+    try std.testing.expectEqual(@as(usize, 1), factory.configure_sockets_count);
 
     try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_on_count);
     try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_off_count);
@@ -341,14 +295,11 @@ test "WireGuard data timer runs on its owner and cancels before stop" {
 }
 
 test "WireGuard connection resolves hostname endpoints through sandbox resolver" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     var fake_backend = FakeBackend{};
     defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
+    var context = ConnectionContext.init(fake_backend.backend());
     var factory = FakeSocketFactory{};
     var resolver = FakeResolver{
         .records = &.{
@@ -367,7 +318,7 @@ test "WireGuard connection resolves hostname endpoints through sandbox resolver"
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
+    const created = try connection.createConnection(&context, allocator, module, .{
         .profile = &tagged,
         .events = recorder.events(),
         .resolver = resolver.resolver(),
@@ -378,7 +329,7 @@ test "WireGuard connection resolves hostname endpoints through sandbox resolver"
     });
     defer created.destroy();
 
-    try std.testing.expect(try startConnection(created));
+    try startConnection(created);
     adapter.testing.setNetworkChangeBehavior(
         connection.testing.adapter(created),
         .suspend_backend_when_offline,
@@ -396,8 +347,6 @@ test "WireGuard connection resolves hostname endpoints through sandbox resolver"
 }
 
 test "WireGuard DNS resolution stably prioritizes IPv4" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const allocator = std.testing.allocator;
     var resolver = FakeResolver{ .records = &.{
         .{ .address = "fd00::1", .is_ipv6 = true },
@@ -426,8 +375,6 @@ test "WireGuard DNS resolution stably prioritizes IPv4" {
 }
 
 test "WireGuard DNS resolution bypasses the resolver for numeric endpoints" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const allocator = std.testing.allocator;
     var resolver = FakeResolver{ .records = &.{
         .{ .address = "64:ff9b::c000:201", .is_ipv6 = true },
@@ -453,8 +400,6 @@ test "WireGuard DNS resolution bypasses the resolver for numeric endpoints" {
 }
 
 test "WireGuard DNS resolution accepts peers without endpoints" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const allocator = std.testing.allocator;
     var resolver = FakeResolver{ .records = &.{} };
     var configuration = try api.WireGuardConfiguration.parse(allocator,
@@ -478,8 +423,6 @@ test "WireGuard DNS resolution accepts peers without endpoints" {
 }
 
 test "WireGuard resolves every peer hostname" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const allocator = std.testing.allocator;
     var resolver = FakeResolver{ .records = &.{
         .{ .address = "198.51.100.10", .is_ipv6 = false },
@@ -507,8 +450,6 @@ test "WireGuard resolves every peer hostname" {
 }
 
 test "WireGuard delegates current-network address mapping to DNSResolver" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
     const allocator = std.testing.allocator;
     var resolver = FakeResolver{
         .records = &.{},
@@ -538,14 +479,11 @@ test "WireGuard delegates current-network address mapping to DNSResolver" {
 }
 
 test "WireGuard connection handles network monitor events" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     var fake_backend = FakeBackend{};
     defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
+    var context = ConnectionContext.init(fake_backend.backend());
     var factory = FakeSocketFactory{};
     var recorder = EventRecorder{};
     var tagged = try api.Profile.parse(allocator,
@@ -558,7 +496,7 @@ test "WireGuard connection handles network monitor events" {
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
+    const created = try connection.createConnection(&context, allocator, module, .{
         .profile = &tagged,
         .events = recorder.events(),
         .resolver = mock.noopDNSResolver(),
@@ -567,160 +505,59 @@ test "WireGuard connection handles network monitor events" {
     });
     defer created.destroy();
 
-    try std.testing.expect(try startConnection(created));
+    try startConnection(created);
     created.betterPath();
-    try std.testing.expectEqual(@as(usize, 1), recorder.rebind_count);
+    try std.testing.expectEqual(@as(usize, 0), recorder.rebind_count);
     try std.testing.expectEqual(@as(usize, 0), fake_backend.bump_sockets_count);
     try std.testing.expectEqual(@as(usize, 0), fake_backend.set_config_count);
     const roaming_workarounds_before = fake_backend.disable_roaming_count;
 
     created.networkChange(.{ .reachable = true });
 
-    try std.testing.expectEqual(@as(usize, 2), recorder.rebind_count);
-    try std.testing.expectEqual(@as(usize, if (builtin.os.tag == .macos) 0 else 1), fake_backend.set_config_count);
+    try std.testing.expectEqual(@as(usize, 0), recorder.rebind_count);
+    try std.testing.expectEqual(@as(usize, 1), fake_backend.bump_sockets_count);
+    try std.testing.expectEqual(@as(usize, 2), factory.configure_sockets_count);
     if (builtin.os.tag == .macos) {
         try std.testing.expect(fake_backend.last_set_config == null);
+        try std.testing.expectEqual(roaming_workarounds_before, fake_backend.disable_roaming_count);
     } else {
+        try std.testing.expectEqual(@as(usize, 1), fake_backend.set_config_count);
         try std.testing.expect(std.mem.indexOf(u8, fake_backend.last_set_config.?, "endpoint=127.0.0.1:51820\n") != null);
+        try std.testing.expectEqual(roaming_workarounds_before + 1, fake_backend.disable_roaming_count);
     }
-    try std.testing.expectEqual(@as(usize, 0), fake_backend.bump_sockets_count);
-    try std.testing.expectEqual(@as(usize, 0), factory.configure_sockets_count);
-    try std.testing.expectEqual(
-        roaming_workarounds_before + @as(usize, if (builtin.os.tag == .macos) 0 else 1),
-        fake_backend.disable_roaming_count,
-    );
 
     created.networkChange(.{ .reachable = false });
     created.betterPath();
+    try std.testing.expectEqual(@as(usize, 0), recorder.rebind_count);
+    try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_on_count);
 
     if (builtin.os.tag == .macos) {
-        // Swift deliberately leaves wg-go alive on macOS regardless of the
-        // reachability boolean and treats each event as a socket/path refresh.
         try std.testing.expectEqual(@as(usize, 0), fake_backend.turn_off_count);
-        try std.testing.expectEqual(@as(usize, 0), fake_backend.bump_sockets_count);
-        try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_on_count);
-
+        try std.testing.expectEqual(@as(usize, 2), fake_backend.bump_sockets_count);
         created.networkChange(.{ .reachable = true });
-        try std.testing.expectEqual(@as(usize, 0), fake_backend.bump_sockets_count);
+        try std.testing.expectEqual(@as(usize, 3), fake_backend.bump_sockets_count);
         try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_on_count);
-
-        try std.testing.expectEqual(@as(usize, 5), recorder.rebind_count);
-        try std.testing.expectEqual(@as(usize, 0), fake_backend.set_config_count);
-        try std.testing.expectEqual(@as(usize, 0), fake_backend.disable_roaming_count);
-        // The alternate policy still reapplies the workaround after live updates.
-        adapter.testing.setNetworkChangeBehavior(connection.testing.adapter(created), .suspend_backend_when_offline);
-        created.networkChange(.{ .reachable = true });
-        try std.testing.expectEqual(@as(usize, 1), fake_backend.set_config_count);
-        try std.testing.expectEqual(@as(usize, 1), fake_backend.disable_roaming_count);
-
-        created.stop();
-        try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_off_count);
     } else {
         try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_off_count);
-        try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_on_count);
-
         created.networkChange(.{ .reachable = true });
+        try std.testing.expectEqual(@as(usize, 1), recorder.tun_request_count);
+        try std.testing.expect(try created.rebindConnection(try createTunDescriptor()));
         try std.testing.expectEqual(@as(usize, 2), fake_backend.turn_on_count);
-
-        created.stop();
-        try std.testing.expectEqual(@as(usize, 2), fake_backend.turn_off_count);
     }
+    created.stop();
+    try std.testing.expectEqual(fake_backend.turn_on_count, fake_backend.turn_off_count);
     const rebinds_before = recorder.rebind_count;
     created.networkChange(.{ .reachable = true });
     created.betterPath();
     try std.testing.expectEqual(rebinds_before, recorder.rebind_count);
 }
 
-test "WireGuard takes ownership of link and TUN descriptors" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-
-    var fake_backend = FakeBackend{};
-    defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
-    var factory = FakeSocketFactory{};
-    var recorder = EventRecorder{};
-    var tagged = try api.Profile.parse(allocator,
-        \\{"version":2,"id":"00000000-0000-4000-8000-000000000000","name":"WireGuard","modules":[
-        \\{"type":"WireGuard","value":{"id":"33333333-3333-4333-8333-333333333333","configuration":{"interface":{"privateKey":"SMy9zR0KUgqYqZ0pcyL3sJmJkmNkU8PA5mnr9nh3zUs=","addresses":["10.0.0.2/24"]},"peers":[{"publicKey":"BJgXqaX9zQbZwBcvWMaYpxzXhIAmKxT4P7d9gklYxhw=","endpoint":"127.0.0.1:51820","allowedIPs":["0.0.0.0/0"]}]}}}
-        \\],"activeModulesIds":["33333333-3333-4333-8333-333333333333"]}
-    );
-    defer tagged.deinit(allocator);
-    const module = conn.activeConnectionModule(&tagged) orelse return error.TestUnexpectedResult;
-    var environment: TimerEnvironment = undefined;
-    try environment.init(allocator);
-    defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
-        .profile = &tagged,
-        .events = recorder.events(),
-        .resolver = mock.noopDNSResolver(),
-        .factory = factory.interface(),
-        .writer = environment.writer(),
-
-        .options = .{ .min_data_count_interval = 2345 },
-    });
-    var destroyed = false;
-    defer if (!destroyed) created.destroy();
-    try std.testing.expectEqual(.link, created.daemon_io);
-
-    var first_link = OwnedDescriptor{};
-    var first_tun = OwnedDescriptor{};
-    var second_link = OwnedDescriptor{};
-    var second_tun = OwnedDescriptor{};
-    try expectEstablished(try created.start(.{ .link = first_link.descriptor() }));
-    try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
-    try created.commit(first_tun.descriptor());
-    try std.testing.expectEqual(@as(usize, 0), first_link.cleanups);
-    try std.testing.expectEqual(@as(usize, 0), first_tun.cleanups);
-    try std.testing.expectEqual(@as(usize, 0), fake_backend.send_keepalives_count);
-
-    try std.testing.expect(try created.rebind(.{ .link = second_link.descriptor() }, null));
-    try std.testing.expectEqual(@as(usize, 1), fake_backend.send_keepalives_count);
-    try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
-    try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_on_count);
-    try std.testing.expectEqual(@as(usize, 1), first_link.cleanups);
-    try std.testing.expectEqual(@as(usize, 0), first_tun.cleanups);
-    var third_link = OwnedDescriptor{};
-    try std.testing.expect(try created.rebind(.{ .link = third_link.descriptor() }, second_tun.descriptor()));
-    try std.testing.expectEqual(@as(usize, 1), second_link.cleanups);
-    try std.testing.expectEqual(@as(usize, 1), first_tun.cleanups);
-
-    // Unexpected EOF from an owned descriptor reaches daemon recovery once.
-    const passive = &connection.testing.adapter(created).transport.passive.io;
-    try std.testing.expect(!wireguard_internal.passive_io.PassiveIO.testing.receive(passive, .tun, &.{}, null, -1));
-    // Worker delivery is immediate; the daemon sink is responsible for queuing recovery.
-    try std.testing.expectEqual(@as(usize, 1), recorder.failure_count);
-    try std.testing.expectEqual(@as(@TypeOf(recorder.failure.?.err_pair.code), .ioFailure), recorder.failure.?.err_pair.code);
-    try std.testing.expectEqual(conn.Connection.Events.FailureDisposition.reconnect, recorder.failure.?.disposition);
-
-    created.stop();
-    created.stop();
-    try std.testing.expectEqual(@as(usize, 1), third_link.cleanups);
-    try std.testing.expectEqual(@as(usize, 1), second_link.cleanups);
-    try std.testing.expectEqual(@as(usize, 1), second_tun.cleanups);
-
-    var final_link = OwnedDescriptor{};
-    var final_tun = OwnedDescriptor{};
-    try expectEstablished(try created.start(.{ .link = final_link.descriptor() }));
-    try created.commit(final_tun.descriptor());
-    created.destroy();
-    destroyed = true;
-    try std.testing.expectEqual(@as(usize, 1), final_link.cleanups);
-    try std.testing.expectEqual(@as(usize, 1), final_tun.cleanups);
-    try std.testing.expectEqual(@as(usize, 2), fake_backend.turn_on_count);
-}
-
 test "WireGuard connection retries temporary shutdown resume and re-resolves peers" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     var fake_backend = FakeBackend{ .fail_turn_on_number = 2 };
     defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
+    var context = ConnectionContext.init(fake_backend.backend());
     var factory = FakeSocketFactory{};
     var resolver = FakeResolver{ .records = &.{
         .{ .address = "198.51.100.10", .is_ipv6 = false },
@@ -736,7 +573,7 @@ test "WireGuard connection retries temporary shutdown resume and re-resolves pee
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
+    const created = try connection.createConnection(&context, allocator, module, .{
         .profile = &tagged,
         .events = recorder.events(),
         .resolver = resolver.resolver(),
@@ -746,103 +583,44 @@ test "WireGuard connection retries temporary shutdown resume and re-resolves pee
     defer created.destroy();
     connection.testing.setTemporaryShutdownRetryDelayMs(created, 1);
 
-    try std.testing.expect(try startConnection(created));
-    // Exercise suspend/resume semantics independently of the host running the
-    // test; platform selection itself is just the production default policy.
-    adapter.testing.setNetworkChangeBehavior(
-        connection.testing.adapter(created),
-        .suspend_backend_when_offline,
-    );
-    var retained_tun = OwnedDescriptor{};
-    try created.commit(retained_tun.descriptor());
-    created.betterPath();
+    try expectEstablished(try created.start(.{}));
+    var retained_tun = mock.TunStats{};
+    try created.commit(try retained_tun.descriptor(allocator));
+    adapter.testing.setNetworkChangeBehavior(connection.testing.adapter(created), .suspend_backend_when_offline);
     created.networkChange(.{ .reachable = false });
-    // The queued rebind must succeed even if an offline event overtakes it.
-    var replacement_link = OwnedDescriptor{};
-    try std.testing.expect(try created.rebind(.{ .link = replacement_link.descriptor() }, null));
-    try std.testing.expectEqual(@as(usize, 0), fake_backend.send_keepalives_count);
     created.networkChange(.{ .reachable = true });
-    try waitForRetry(&environment, &fake_backend, 3);
+    try std.testing.expectEqual(@as(usize, 1), recorder.tun_request_count);
 
+    var rejected = mock.TunStats{};
+    try std.testing.expect(try created.rebindConnection(try rejected.descriptor(allocator)));
+    try std.testing.expectEqual(@as(usize, 1), rejected.cleanups);
+    try std.testing.expectEqual(@as(usize, 0), retained_tun.cleanups);
+    try std.testing.expectEqual(@as(usize, 0), fake_backend.send_keepalives_count);
+    try loop_helpers.expectTimerCount(environment.looper, &recorder.tun_request_count, 2);
+
+    var replacement = mock.TunStats{};
+    try std.testing.expect(try created.rebindConnection(try replacement.descriptor(allocator)));
     try std.testing.expectEqual(@as(usize, 3), fake_backend.turn_on_count);
     try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_off_count);
+    try std.testing.expectEqual(@as(usize, 1), fake_backend.send_keepalives_count);
     try std.testing.expectEqual(@as(usize, 3), resolver.resolve_count);
-
-    try std.testing.expectEqual(@as(usize, 0), factory.configure_sockets_count);
+    try std.testing.expectEqual(@as(usize, 2), factory.configure_sockets_count);
     try std.testing.expectEqual(@as(usize, 0), recorder.failure_count);
     try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
-    try std.testing.expectEqual(@as(usize, 2), recorder.rebind_count);
     try std.testing.expectEqual(@as(usize, 0), recorder.stopped_count);
-    try std.testing.expectEqual(@as(usize, 0), retained_tun.cleanups);
+    try std.testing.expectEqual(@as(usize, 1), retained_tun.cleanups);
 
     created.stop();
     try std.testing.expectEqual(@as(usize, 2), fake_backend.turn_off_count);
-    try std.testing.expectEqual(@as(usize, 1), retained_tun.cleanups);
-}
-
-test "WireGuard connection retries passive backend failure without terminal events" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-
-    var fake_backend = FakeBackend{ .fail_turn_on_number = 2 };
-    defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
-    var factory = FakeSocketFactory{};
-    var recorder = EventRecorder{};
-    var tagged = try api.Profile.parse(allocator,
-        \\{"version":2,"id":"00000000-0000-4000-8000-000000000000","name":"WireGuard","modules":[
-        \\{"type":"WireGuard","value":{"id":"33333333-3333-4333-8333-333333333333","configuration":{"interface":{"privateKey":"SMy9zR0KUgqYqZ0pcyL3sJmJkmNkU8PA5mnr9nh3zUs=","addresses":["10.0.0.2/24"]},"peers":[{"publicKey":"BJgXqaX9zQbZwBcvWMaYpxzXhIAmKxT4P7d9gklYxhw=","endpoint":"127.0.0.1:51820","allowedIPs":["0.0.0.0/0"]}]}}}
-        \\],"activeModulesIds":["33333333-3333-4333-8333-333333333333"]}
-    );
-    defer tagged.deinit(allocator);
-    const module = conn.activeConnectionModule(&tagged) orelse return error.TestUnexpectedResult;
-    var environment: TimerEnvironment = undefined;
-    try environment.init(allocator);
-    defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
-        .profile = &tagged,
-        .events = recorder.events(),
-        .resolver = mock.noopDNSResolver(),
-        .factory = factory.interface(),
-        .writer = environment.writer(),
-    });
-    defer created.destroy();
-    connection.testing.setTemporaryShutdownRetryDelayMs(created, 1);
-
-    try std.testing.expect(try startConnection(created));
-    adapter.testing.setNetworkChangeBehavior(
-        connection.testing.adapter(created),
-        .suspend_backend_when_offline,
-    );
-    created.networkChange(.{ .reachable = false });
-    created.networkChange(.{ .reachable = true });
-
-    // A transient backend failure must not emit terminal events.
-    try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_off_count);
-    try std.testing.expectEqual(@as(usize, 0), recorder.failure_count);
-    try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
-    try std.testing.expectEqual(@as(usize, 0), recorder.stopped_count);
-
-    try waitForRetry(&environment, &fake_backend, 3);
-
-    try std.testing.expect(!connection.testing.adapter(created).isStopped());
-
-    try std.testing.expectEqual(@as(usize, 3), fake_backend.turn_on_count);
-    try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
-    try std.testing.expectEqual(@as(usize, 0), recorder.stopped_count);
+    try std.testing.expectEqual(@as(usize, 1), replacement.cleanups);
 }
 
 test "WireGuard connection cancels when a temporary shutdown retry cannot be scheduled" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     var fake_backend = FakeBackend{};
     defer fake_backend.deinit(allocator);
-    const context = ConnectionContext.init(fake_backend.backend());
+    var context = ConnectionContext.init(fake_backend.backend());
     var factory = FakeSocketFactory{};
     var recorder = EventRecorder{};
     var tagged = try api.Profile.parse(allocator,
@@ -855,7 +633,7 @@ test "WireGuard connection cancels when a temporary shutdown retry cannot be sch
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    const created = try connection.testing.createConnection(allocator, context.backend, .link, module, .{
+    const created = try connection.createConnection(&context, allocator, module, .{
         .profile = &tagged,
         .events = recorder.events(),
         .resolver = mock.noopDNSResolver(),
@@ -864,7 +642,7 @@ test "WireGuard connection cancels when a temporary shutdown retry cannot be sch
     });
     defer created.destroy();
 
-    try std.testing.expect(try startConnection(created));
+    try startConnection(created);
     adapter.testing.setNetworkChangeBehavior(
         connection.testing.adapter(created),
         .suspend_backend_when_offline,
@@ -895,7 +673,6 @@ const FakeBackend = struct {
     disable_roaming_count: usize = 0,
     fail_turn_on_number: ?usize = null,
     out_of_memory_turn_on_number: ?usize = null,
-    transport: ?backend_mod.StartTunnelPassive = null,
     last_settings: ?[]u8 = null,
     last_set_config: ?[]u8 = null,
 
@@ -913,8 +690,7 @@ const FakeBackend = struct {
 };
 
 const fake_backend_vtable = backend_mod.Backend.VTable{
-    .turn_on_passive = fakeTurnOn,
-    .complete_io = fakeCompleteIO,
+    .turn_on = fakeTurnOn,
     .turn_off = fakeTurnOff,
     .get_config = fakeGetConfig,
     .set_config = fakeSetConfig,
@@ -928,11 +704,11 @@ fn fakeTurnOn(
     ptr: ?*anyopaque,
     allocator: std.mem.Allocator,
     settings: [:0]const u8,
-    tunnel: backend_mod.StartTunnelPassive,
+    tunnel: backend_mod.StartTunnel,
 ) backend_mod.Error!i32 {
     const self: *FakeBackend = @ptrCast(@alignCast(ptr.?));
-    std.testing.expect(tunnel.link.read != null and tunnel.link.write != null and tunnel.tun.read != null and tunnel.tun.write != null) catch unreachable;
-    self.transport = tunnel;
+    std.testing.expect(tunnel.descriptor() != null) catch unreachable;
+    std.testing.expectEqualStrings("00000000-0000-4000-8000-000000000000", &tunnel.profile_id.?) catch unreachable;
     self.turn_on_count += 1;
     if (self.out_of_memory_turn_on_number == self.turn_on_count)
         return error.OutOfMemory;
@@ -1055,7 +831,7 @@ const FakeSocketFactory = struct {
 };
 
 const fake_socket_factory_vtable = blk: {
-    var table = mock.noopSocketFactory().vtable.*;
+    var table = mock.noop_socket_factory_vtable;
     table.configure_sockets = fakeConfigureSockets;
     break :blk table;
 };
@@ -1133,13 +909,15 @@ fn recordNeedsRebind(ctx: *anyopaque, _: ?api.TunnelRemoteInfoWrapper) void {
     self.rebind_count += 1;
 }
 
-fn startConnection(created: conn.Connection) !bool {
-    const socket = (try io.SocketWrapper.create(std.testing.allocator, null, .{ .ipv4 = true, .ipv6 = false })) orelse return error.SocketFailed;
-    const link = socket.linkDescriptor();
-    return (try consumeStartResult(try created.start(.{
-        .link = link,
-        .local_port = if (builtin.os.tag == .windows) 51820 else (try link.localAddress()).port,
-    }))) == .established;
+fn startConnection(created: conn.Connection) !void {
+    try expectEstablished(try created.start(.{}));
+    try created.commit(try createTunDescriptor());
+}
+
+fn createTunDescriptor() !io.TunDescriptor {
+    const tun = try mock.createTun(std.testing.allocator);
+    errdefer tun.destroy();
+    return tun.tunDescriptor();
 }
 
 fn consumeStartResult(result: conn.Connection.StartResult) !std.meta.Tag(conn.Connection.StartResult) {
@@ -1158,59 +936,10 @@ fn expectEstablished(result: conn.Connection.StartResult) !void {
     try std.testing.expectEqual(.established, try consumeStartResult(result));
 }
 
-test "WireGuard backend dispatches the passive startup payload separately" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows and !source.windows_enabled) return error.SkipZigTest;
-    const Probe = struct {
-        fn turnOn(raw: ?*anyopaque, _: std.mem.Allocator, settings: [:0]const u8, tunnel: backend_mod.StartTunnelPassive) backend_mod.Error!i32 {
-            const called: *bool = @ptrCast(@alignCast(raw.?));
-            if (tunnel.context != raw.? or tunnel.link.local_port != 51820 or tunnel.tun.mtu != 1420 or
-                !std.mem.eql(u8, settings, "passive")) return error.TransportFailure;
-            called.* = true;
-            return 7;
-        }
-    };
-    var called = false;
-    var vtable = fake_backend_vtable;
-    vtable.turn_on_passive = Probe.turnOn;
-    const backend = backend_mod.Backend{ .ptr = &called, .vtable = &vtable };
-    const tunnel = backend_mod.StartTunnelPassive{
-        .link = .{ .local_port = 51820, .read = null, .write = null },
-        .tun = .{ .mtu = 1420, .read = null, .write = null },
-        .context = &called,
-    };
-    try std.testing.expectEqual(@as(i32, 7), try backend.turnOnPassive(std.testing.allocator, "passive", tunnel));
-    try std.testing.expect(called);
-    try std.testing.expect(backend_mod.goBackend().vtable.complete_io != null);
-
-    const tun = try mock.createTun(std.testing.allocator);
-    defer tun.destroy();
-    try std.testing.expectError(error.TransportFailure, backend.turnOn(std.testing.allocator, "legacy", .{
-        .tun = tun,
-        .ifname = "test",
-    }));
-}
-
-test "WireGuard adapter supports active startup and both reachability policies" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+test "WireGuard adapter supports startup and both reachability policies" {
     const allocator = std.testing.allocator;
-    const Probe = struct {
-        fn turnOn(raw: ?*anyopaque, alloc: std.mem.Allocator, settings: [:0]const u8, tunnel: backend_mod.StartTunnel) backend_mod.Error!i32 {
-            const self: *FakeBackend = @ptrCast(@alignCast(raw.?));
-            std.testing.expectEqualStrings("00000000-0000-4000-8000-000000000000", tunnel.ifname) catch unreachable;
-            self.turn_on_count += 1;
-            if (self.last_settings) |value| alloc.free(value);
-            self.last_settings = try alloc.dupe(u8, settings);
-            return 7;
-        }
-    };
     var fake_backend = FakeBackend{};
     defer fake_backend.deinit(allocator);
-    var vtable = fake_backend_vtable;
-    vtable.turn_on = Probe.turnOn;
     var factory = FakeSocketFactory{};
     var profile = try api.Profile.parse(allocator,
         \\{"version":2,"id":"00000000-0000-4000-8000-000000000000","name":"WireGuard","modules":[],"activeModulesIds":[]}
@@ -1220,14 +949,14 @@ test "WireGuard adapter supports active startup and both reachability policies" 
         \\{"interface":{"privateKey":"SMy9zR0KUgqYqZ0pcyL3sJmJkmNkU8PA5mnr9nh3zUs=","addresses":["10.0.0.2/24"]},"peers":[]}
     );
     defer configuration.deinit(allocator);
-    const tun = try io.TunWrapper.create(allocator, null);
-    var sut = try adapter.WireGuardAdapter.init(profile.id, .{ .ptr = &fake_backend, .vtable = &vtable }, .none, mock.noopDNSResolver(), factory.interface(), &profile, &configuration, 1000);
+    var tun = mock.TunStats{};
+    var sut = adapter.WireGuardAdapter.init(profile.id, fake_backend.backend(), mock.noopDNSResolver(), factory.interface(), &profile, &configuration, 1000);
     defer sut.deinit(allocator);
 
     sut.sendKeepalives(); // Safe before startup.
-    var initial_info = (try sut.start(allocator, .{})).?;
+    var initial_info = (try sut.start(allocator)).?;
     defer initial_info.deinit(allocator);
-    try sut.commit(allocator, .{ .fd = -1, .io = .{ .tun = tun } });
+    try sut.commit(allocator, try tun.descriptor(allocator));
     try std.testing.expect(sut.isStarted());
     try std.testing.expectEqual(@as(usize, 1), factory.configure_sockets_count);
     sut.sendKeepalives();
@@ -1245,12 +974,15 @@ test "WireGuard adapter supports active startup and both reachability policies" 
     try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_off_count);
     const result = sut.didUpdateReachable(allocator, true);
     try std.testing.expect(result == .needs_rebind);
-    var info = result.needs_rebind.?;
+    var info = result.needs_rebind;
     defer info.deinit(allocator);
-    const replacement = try io.TunWrapper.create(allocator, null);
     var recorder = EventRecorder{};
+    try std.testing.expect(sut.state == .temporary_shutdown);
     sut.prepareLinkRefresh(info, recorder.events());
-    try sut.commit(allocator, .{ .fd = -1, .io = .{ .tun = replacement } });
+    try std.testing.expect(sut.state == .recommitting);
+    try std.testing.expectEqual(@as(usize, 1), recorder.tun_request_count);
+    var replacement = mock.TunStats{};
+    try sut.commit(allocator, try replacement.descriptor(allocator));
     try std.testing.expectEqual(@as(usize, 2), fake_backend.turn_on_count);
     _ = sut.didUpdateReachable(allocator, true);
     try std.testing.expectEqual(@as(usize, 2), fake_backend.bump_sockets_count);
@@ -1260,16 +992,10 @@ test "WireGuard adapter supports active startup and both reachability policies" 
     try std.testing.expectEqual(@as(usize, 2), fake_backend.turn_off_count);
 }
 
-test "WireGuard none mode resolves hostnames before establishment and resets uncommitted starts" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+test "WireGuard connection resolves hostnames before establishment and resets uncommitted starts" {
     const allocator = std.testing.allocator;
     var fake_backend = FakeBackend{};
     defer fake_backend.deinit(allocator);
-    var vtable = fake_backend_vtable;
-    vtable.turn_on = fakeActiveTurnOn;
-    vtable.complete_io = null;
     var factory = FakeSocketFactory{};
     var recorder = EventRecorder{};
     var resolver = FakeResolver{
@@ -1285,7 +1011,7 @@ test "WireGuard none mode resolves hostnames before establishment and resets unc
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    var context = ConnectionContext.init(.{ .ptr = &fake_backend, .vtable = &vtable });
+    var context = ConnectionContext.init(fake_backend.backend());
     const created = try connection.createConnection(&context, allocator, conn.activeConnectionModule(&profile).?, .{
         .profile = &profile,
         .events = recorder.events(),
@@ -1294,31 +1020,30 @@ test "WireGuard none mode resolves hostnames before establishment and resets unc
         .writer = environment.writer(),
     });
     defer created.destroy();
-    const remote = conn.RemoteDescriptor{};
 
     // Fail before the daemon sees establishment and applies routes or DNS.
-    try std.testing.expectError(error.DNSResolutionFailure, created.start(remote));
+    try std.testing.expectError(error.DNSResolutionFailure, created.start(.{}));
     try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
     try std.testing.expectEqual(@as(usize, 0), fake_backend.turn_on_count);
     resolver.resolve_error = error.OutOfMemory;
-    try std.testing.expectError(error.OutOfMemory, created.start(remote));
+    try std.testing.expectError(error.OutOfMemory, created.start(.{}));
     try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
 
     resolver.resolve_error = null;
-    try expectEstablished(try created.start(remote));
+    try expectEstablished(try created.start(.{}));
     try std.testing.expectEqual(@as(usize, 3), resolver.resolve_count);
     try std.testing.expect(resolver.last_flags.contains(.allAddresses));
     try std.testing.expectEqual(@as(usize, 0), resolver.resolve_address_count);
     try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
     try std.testing.expectEqual(@as(usize, 0), fake_backend.turn_on_count);
     // Repeated start while awaiting commit must preserve the prepared answers.
-    try std.testing.expectEqual(.started, try consumeStartResult(try created.start(remote)));
+    try std.testing.expectEqual(.started, try consumeStartResult(try created.start(.{})));
     try std.testing.expectEqual(@as(usize, 3), resolver.resolve_count);
 
     // Cancellation before commit must discard cached answers, despite no Go handle.
     created.stop();
     resolver.records = &.{.{ .address = "198.51.100.20", .is_ipv6 = false }};
-    try expectEstablished(try created.start(remote));
+    try expectEstablished(try created.start(.{}));
     try std.testing.expectEqual(@as(usize, 4), resolver.resolve_count);
     try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
 
@@ -1326,10 +1051,8 @@ test "WireGuard none mode resolves hostnames before establishment and resets unc
     // while numeric mapping uses the current network.
     resolver.resolve_error = error.ResolutionFailure;
     resolver.mapped_address = "64:ff9b::c633:6414";
-    var owned = OwnedDescriptor{};
-    const tun = try io.TunWrapper.create(allocator, null);
-    tun.test_descriptor = owned.descriptor();
-    try created.commit(.{ .fd = -1, .io = .{ .tun = tun } });
+    var owned = mock.TunStats{};
+    try created.commit(try owned.descriptor(allocator));
     try std.testing.expectEqual(@as(usize, 4), resolver.resolve_count);
     try std.testing.expectEqual(@as(usize, 1), resolver.resolve_address_count);
     try std.testing.expectEqual(@as(usize, 1), fake_backend.turn_on_count);
@@ -1347,10 +1070,8 @@ test "WireGuard none mode resolves hostnames before establishment and resets unc
     try std.testing.expect(connection.testing.adapter(created).retryTemporaryShutdown(allocator) == .unchanged);
     try std.testing.expectEqual(@as(usize, 5), resolver.resolve_count);
     try std.testing.expectEqual(@as(usize, 1), recorder.tun_request_count);
-    var replacement_owned = OwnedDescriptor{};
-    const replacement = try io.TunWrapper.create(allocator, null);
-    replacement.test_descriptor = replacement_owned.descriptor();
-    try std.testing.expect(try created.rebind(.{}, .{ .fd = -1, .io = .{ .tun = replacement } }));
+    var replacement_owned = mock.TunStats{};
+    try std.testing.expect(try created.rebindConnection(try replacement_owned.descriptor(allocator)));
     try std.testing.expectEqual(@as(usize, 5), resolver.resolve_count);
     try std.testing.expectEqual(@as(usize, 2), fake_backend.turn_on_count);
     created.stop();
@@ -1358,16 +1079,10 @@ test "WireGuard none mode resolves hostnames before establishment and resets unc
     try std.testing.expectEqual(@as(usize, 1), replacement_owned.cleanups);
 }
 
-test "WireGuard none mode owns committed TUN and refreshes backend sockets" {
-    const native_runtime = try NativeRuntime.init();
-    defer native_runtime.deinit();
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+test "WireGuard connection owns committed TUN and refreshes backend sockets" {
     const allocator = std.testing.allocator;
     var fake_backend = FakeBackend{};
     defer fake_backend.deinit(allocator);
-    var vtable = fake_backend_vtable;
-    vtable.turn_on = fakeActiveTurnOn;
-    vtable.complete_io = null;
     var factory = FakeSocketFactory{};
     var recorder = EventRecorder{};
     var profile = try api.Profile.parse(allocator,
@@ -1379,7 +1094,7 @@ test "WireGuard none mode owns committed TUN and refreshes backend sockets" {
     var environment: TimerEnvironment = undefined;
     try environment.init(allocator);
     defer environment.deinit();
-    var context = ConnectionContext.init(.{ .ptr = &fake_backend, .vtable = &vtable });
+    var context = ConnectionContext.init(fake_backend.backend());
     const created = try connection.createConnection(&context, allocator, conn.activeConnectionModule(&profile).?, .{
         .profile = &profile,
         .events = recorder.events(),
@@ -1389,17 +1104,14 @@ test "WireGuard none mode owns committed TUN and refreshes backend sockets" {
     });
     var destroyed = false;
     defer if (!destroyed) created.destroy();
-    try std.testing.expectEqual(.none, created.daemon_io);
+    try std.testing.expect(created.daemon_io == .connection);
     connection.testing.setTemporaryShutdownRetryDelayMs(created, 1);
-    const remote = conn.RemoteDescriptor{};
-    try expectEstablished(try created.start(remote));
+    try expectEstablished(try created.start(.{}));
     try std.testing.expectEqual(@as(usize, 0), recorder.established_count);
     try std.testing.expectEqual(@as(usize, 0), fake_backend.turn_on_count);
 
-    var owned = OwnedDescriptor{};
-    const tun = try io.TunWrapper.create(allocator, null);
-    tun.test_descriptor = owned.descriptor();
-    try created.commit(.{ .fd = -1, .io = .{ .tun = tun } });
+    var owned = mock.TunStats{};
+    try created.commit(try owned.descriptor(allocator));
     try std.testing.expectEqual(@as(usize, 1), factory.configure_sockets_count);
     try std.testing.expectEqual(@as(usize, 0), owned.cleanups);
     const sut = connection.testing.adapter(created);
@@ -1421,22 +1133,17 @@ test "WireGuard none mode owns committed TUN and refreshes backend sockets" {
     created.networkChange(.{ .reachable = true });
     try std.testing.expectEqual(@as(usize, 1), recorder.tun_request_count);
     // Recommit failures retain the previous TUN and release the rejected one.
-    var failed_owned = OwnedDescriptor{};
-    const failed_tun = try io.TunWrapper.create(allocator, null);
-    failed_tun.test_descriptor = failed_owned.descriptor();
+    var failed_owned = mock.TunStats{};
     factory.fail_configure_sockets = true;
-    try std.testing.expect(try created.rebind(.{}, .{ .fd = -1, .io = .{ .tun = failed_tun } }));
+    try std.testing.expect(try created.rebindConnection(try failed_owned.descriptor(allocator)));
     try std.testing.expectEqual(@as(usize, 1), failed_owned.cleanups);
     try std.testing.expectEqual(@as(usize, 0), owned.cleanups);
     factory.fail_configure_sockets = false;
-    try std.testing.expect(try loop_helpers.poll(&environment.looper, 20));
-    try std.testing.expectEqual(@as(usize, 2), recorder.tun_request_count);
+    try loop_helpers.expectTimerCount(environment.looper, &recorder.tun_request_count, 2);
     try std.testing.expectEqual(@as(usize, 0), recorder.failure_count);
     try std.testing.expectEqual(@as(usize, 0), recorder.stopped_count);
-    var replacement_owned = OwnedDescriptor{};
-    const replacement = try io.TunWrapper.create(allocator, null);
-    replacement.test_descriptor = replacement_owned.descriptor();
-    try std.testing.expect(try created.rebind(.{}, .{ .fd = -1, .io = .{ .tun = replacement } }));
+    var replacement_owned = mock.TunStats{};
+    try std.testing.expect(try created.rebindConnection(try replacement_owned.descriptor(allocator)));
     try std.testing.expectEqual(@as(usize, 1), owned.cleanups);
     try std.testing.expectEqual(@as(usize, 3), fake_backend.turn_on_count);
     try std.testing.expectEqual(@as(usize, 0), recorder.rebind_count);
@@ -1447,12 +1154,10 @@ test "WireGuard none mode owns committed TUN and refreshes backend sockets" {
     try std.testing.expectEqual(@as(usize, 1), replacement_owned.cleanups);
 
     // Initial commit failures release the TUN and close the new backend.
-    try expectEstablished(try created.start(remote));
-    var rejected = OwnedDescriptor{};
-    const rejected_tun = try io.TunWrapper.create(allocator, null);
-    rejected_tun.test_descriptor = rejected.descriptor();
+    try expectEstablished(try created.start(.{}));
+    var rejected = mock.TunStats{};
     factory.fail_configure_sockets = true;
-    try std.testing.expectError(error.UnableToStart, created.commit(.{ .fd = -1, .io = .{ .tun = rejected_tun } }));
+    try std.testing.expectError(error.UnableToStart, created.commit(try rejected.descriptor(allocator)));
     try std.testing.expectEqual(@as(usize, 4), fake_backend.turn_off_count);
     try std.testing.expectEqual(@as(usize, 1), rejected.cleanups);
     created.stop();
@@ -1460,11 +1165,9 @@ test "WireGuard none mode owns committed TUN and refreshes backend sockets" {
     try std.testing.expectEqual(@as(usize, 2), recorder.stopped_count);
 
     factory.fail_configure_sockets = false;
-    try expectEstablished(try created.start(remote));
-    var final_owned = OwnedDescriptor{};
-    const final_tun = try io.TunWrapper.create(allocator, null);
-    final_tun.test_descriptor = final_owned.descriptor();
-    try created.commit(.{ .fd = -1, .io = .{ .tun = final_tun } });
+    try expectEstablished(try created.start(.{}));
+    var final_owned = mock.TunStats{};
+    try created.commit(try final_owned.descriptor(allocator));
     created.networkChange(.{ .reachable = false });
     created.networkChange(.{ .reachable = true });
     // Destruction before recommit still owns and releases the retained TUN.
@@ -1474,39 +1177,27 @@ test "WireGuard none mode owns committed TUN and refreshes backend sockets" {
     try std.testing.expectEqual(@as(usize, 1), final_owned.cleanups);
 }
 
-fn fakeActiveTurnOn(raw: ?*anyopaque, allocator: std.mem.Allocator, settings: [:0]const u8, start: backend_mod.StartTunnel) backend_mod.Error!i32 {
-    const self: *FakeBackend = @ptrCast(@alignCast(raw.?));
-    std.testing.expectEqualStrings("33333333-3333-4333-8333-333333333333", start.ifname) catch unreachable;
-    self.turn_on_count += 1;
-    if (self.last_settings) |value| allocator.free(value);
-    self.last_settings = try allocator.dupe(u8, settings);
-    if (self.fail_turn_on_number == self.turn_on_count) return -1;
-    return 7;
-}
-
-fn fakeCompleteIO(_: usize, _: u32, _: i32) callconv(.c) void {}
-
 const TimerEnvironment = struct {
     mux: loop_helpers.Mux,
-    looper: source.net_looper.Looper,
+    looper: *source.net_looper.Looper,
 
     fn init(self: *@This(), allocator: std.mem.Allocator) !void {
         const mux = try loop_helpers.Mux.init();
         errdefer mux.deinit();
         self.* = .{
             .mux = mux,
-            .looper = try source.net_looper.Looper.init(allocator, .{
+            .looper = try source.net_looper.Looper.create(allocator, .{
                 .mux = mux.handle,
             }),
         };
     }
     fn deinit(self: *@This()) void {
-        self.looper.deinit();
+        self.looper.destroy();
         self.mux.deinit();
     }
 
     fn writer(self: *@This()) source.net.ConnectionWriter {
-        return source.net.ConnectionWriter.init(&self.looper, &vtable);
+        return source.net.ConnectionWriter.init(self.looper, &vtable);
     }
     fn write(raw: *anyopaque, packets: io.Packets, side: io.Side, destination: ?io.SocketAddress) (source.net.SubmissionError || error{MissingDestination})!void {
         const loop: *source.net_looper.Looper = @ptrCast(@alignCast(raw));
@@ -1529,11 +1220,3 @@ const TimerEnvironment = struct {
         .cancel_timer = cancel,
     };
 };
-
-fn waitForRetry(environment: *TimerEnvironment, backend: *FakeBackend, expected: usize) !void {
-    const deadline = core.monotonicNs() + 2 * std.time.ns_per_s;
-    while (backend.turn_on_count < expected) {
-        if (core.monotonicNs() >= deadline) return error.Timeout;
-        try std.testing.expect(try loop_helpers.poll(&environment.looper, 10));
-    }
-}

@@ -831,6 +831,7 @@ char *pp_openssl_key_decrypted_from_pem(const char *pem, const char *passphrase)
 #include <openssl/err.h>
 #include <stdio.h>
 #include "portable/common.h"
+#include "portable/file.h"
 #include "crypto/tls.h"
 #include "crypto_openssl.h"
 
@@ -1118,7 +1119,7 @@ char *pp_openssl_tls_ca_md5(const pp_tls tls) {
     uint8_t md[16];
     unsigned int len;
 
-    FILE *pem = pp_fopen(tls->opt->ca_path, "r");
+    FILE *pem = pp_file_open(tls->opt->ca_path, "r");
     if (!pem) {
         goto failure;
     }
@@ -1128,7 +1129,7 @@ char *pp_openssl_tls_ca_md5(const pp_tls tls) {
     }
     X509_digest(cert, alg, md, &len);
     X509_free(cert);
-    fclose(pem);
+    pp_file_close(pem);
     pp_assert(len == sizeof(md));//, @"Unexpected MD5 size (%d != %lu)", len, sizeof(md));
 
     char *hex = pp_alloc(2 * sizeof(md) + 1);
@@ -1140,7 +1141,7 @@ char *pp_openssl_tls_ca_md5(const pp_tls tls) {
     return hex;
 
 failure:
-    if (pem) fclose(pem);
+    if (pem) pp_file_close(pem);
     return NULL;
 }
 
@@ -1254,7 +1255,7 @@ failure:
 
 pp_crypto_fnt pp_crypto_fnt_openssl(void) {
     pp_crypto_fnt table = {
-        .name = "openssl",
+        .name = "OpenSSL",
 
         .enc = {
             .init_seed = pp_openssl_crypto_init_seed,

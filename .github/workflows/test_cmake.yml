@@ -1,0 +1,110 @@
+name: Unit Tests (CMake)
+
+on:
+  workflow_dispatch:
+
+env:
+  ARCH: x64
+  INSTALL_DIR: dist
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: partout-io/setup-zig@main
+      - name: Verify C ABI build excludes C++
+        run: cmake -S ci/tests/c-abi -B .cmake-c-abi
+      - name: Build with CMake (no vendors)
+        shell: bash
+        run: |
+          cmake -G Ninja -S . -B .cmake -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR" -DPP_BUILD_CPP_RUNTIME=ON
+          cmake --build .cmake --parallel 2
+          cmake --install .cmake --strip
+      - name: Configure C++ tests
+        shell: bash
+        run: >-
+          cmake -S runtimes/tests/cpp -B .cmake-cpp-tests
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/$INSTALL_DIR"
+      - name: Build C++ tests
+        run: cmake --build .cmake-cpp-tests --config Release --parallel 2
+      - name: Run C++ tests
+        run: ctest --test-dir .cmake-cpp-tests -C Release --output-on-failure --no-tests=error
+      - name: Verify output
+        shell: bash
+        run: ./ci/verify-linux.sh "$INSTALL_DIR"
+      - name: Configure installed SDK consumer
+        shell: bash
+        run: >-
+          cmake -S runtimes/tests/sdk -B .cmake-sdk-consumer
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/$INSTALL_DIR"
+          -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
+          -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
+      - name: Build installed SDK consumer
+        run: cmake --build .cmake-sdk-consumer --config Release --parallel 2
+      - name: Run installed SDK consumer
+        run: ctest --test-dir .cmake-sdk-consumer -C Release --output-on-failure --no-tests=error
+
+  winrt:
+    name: Windows WinRT
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: egor-tensin/vs-shell@v2
+        with:
+          arch: ${{ env.ARCH }}
+      - uses: partout-io/setup-zig@main
+      - name: Build WinRT tests
+        shell: pwsh
+        run: |
+          cmake -G "Ninja Multi-Config" -S . -B .cmake `
+            -DCMAKE_INSTALL_PREFIX="$env:INSTALL_DIR" `
+            -DPP_BUILD_WINRT=ON -DPP_TEST_WINRT_RUNTIME=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build .cmake --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install .cmake --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run WinRT tests
+        shell: pwsh
+        run: ctest --test-dir .cmake -C Release --output-on-failure --no-tests=error
+      - name: Verify output
+        shell: pwsh
+        run: ./ci/verify-windows.ps1 $env:INSTALL_DIR
+      - name: Run Zig tests
+        shell: pwsh
+        run: zig build test -Dopenvpn=true -Dwireguard=true
+
+  wintun:
+    name: Windows Wintun
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: egor-tensin/vs-shell@v2
+        with:
+          arch: ${{ env.ARCH }}
+      - uses: partout-io/setup-zig@main
+      - name: Build Wintun tests
+        shell: pwsh
+        run: |
+          cmake -G "Ninja Multi-Config" -S . -B .cmake `
+            -DCMAKE_INSTALL_PREFIX="$env:INSTALL_DIR" `
+            -DPP_BUILD_WINTUN=ON -DPP_TEST_WINTUN_RUNTIME=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build .cmake --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install .cmake --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Wintun tests
+        shell: pwsh
+        run: ctest --test-dir .cmake -C Release --output-on-failure --no-tests=error
+      - name: Verify output
+        shell: pwsh
+        run: ./ci/verify-windows.ps1 $env:INSTALL_DIR

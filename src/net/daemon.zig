@@ -2,19 +2,18 @@
 //
 // SPDX-License-Identifier: GPL-3.0
 
-//! Daemon owns the shared profile, lifecycle state, controller, and reporting.
-//! Its private SettingsDaemon and ConnectionDaemon implementations borrow it
-//! and supply the behavior for each profile type.
+//! Daemon owns a copy of the profile and shares its state with SettingsDaemon
+//! or ConnectionDaemon. The caller keeps controller and callback contexts
+//! alive until destroy() returns.
 //!
 //! SettingsDaemon is synchronous; callers serialize its controls. ConnectionDaemon
 //! owns an actor that serializes connection work and updates to shared state.
-//! Lifecycle callbacks defer actor work; reporting callbacks run on the event-loop thread.
+//! Connection events are queued for the actor, which also reports state changes.
 //! A serial worker owns endpoint resolution and prepares links outside the event loop.
 //! Ordinary reconnects retain Connection; terminal looper failure ends the event loop.
 //! Stop before destroy; monitors must cease callbacks after setEventHandler(null).
 
 const std = @import("std");
-const builtin = @import("builtin");
 
 const ffi = @import("../c/exports.zig");
 const core = @import("../core/exports.zig");
@@ -43,6 +42,7 @@ pub const Error = api.DecodeError || conn_mod.CreateError || error{
     AlreadyStarted,
     Closed,
     IdGeneration,
+    InvalidArgs,
     InvalidProfile,
     LooperFailure,
 };
@@ -114,6 +114,8 @@ pub const Daemon = struct {
         original_profile: *const api.Profile,
         context: Context,
     ) Error!*Daemon {
+        const log_scope = log.enter(original_profile.id);
+        defer log_scope.leave();
         log.write(.notice, "Using daemon");
         var profile = try original_profile.clone(allocator);
         errdefer profile.deinit(allocator);
@@ -146,6 +148,8 @@ pub const Daemon = struct {
     }
 
     pub fn destroy(self: *Daemon) void {
+        const log_scope = log.enter(self.profile.id);
+        defer log_scope.leave();
         log.write(.debug, "Deinit daemon");
         if (self.state != .initial and self.state != .stopped)
             @panic("Daemon.destroy() requires an initial or fully stopped daemon");
@@ -167,6 +171,8 @@ pub const Daemon = struct {
     }
 
     pub fn start(self: *const Daemon) Error!void {
+        const log_scope = log.enter(self.profile.id);
+        defer log_scope.leave();
         return switch (self.implementation) {
             .settings => |settings| settings.start(),
             .connection => |connection| connection.start(),
@@ -174,6 +180,8 @@ pub const Daemon = struct {
     }
 
     pub fn hold(self: *const Daemon) void {
+        const log_scope = log.enter(self.profile.id);
+        defer log_scope.leave();
         switch (self.implementation) {
             .settings => |settings| settings.hold(),
             .connection => |connection| connection.hold(),
@@ -181,6 +189,8 @@ pub const Daemon = struct {
     }
 
     pub fn stop(self: *const Daemon) void {
+        const log_scope = log.enter(self.profile.id);
+        defer log_scope.leave();
         switch (self.implementation) {
             .settings => |settings| settings.stop(),
             .connection => |connection| connection.stop(),
@@ -386,7 +396,6 @@ const ConnectionDaemon = struct {
     jobs: core.Fifo(Job),
     jobs_mutex: core.Mutex,
     jobs_condition: core.concurrency.Condition = .{},
-    packet_receive_failed: bool = false,
     is_running: bool,
 
     // Internal state
@@ -412,11 +421,7 @@ const ConnectionDaemon = struct {
         errdefer allocator.destroy(self);
         const mux = io_c.pp_mux_create(2) orelse return error.LooperFailure;
         errdefer io_c.pp_mux_free(mux);
-        const looper = Looper.create(allocator, .{
-            .mux = mux,
-            .on_receive = onPacketsReceived,
-            .receive_context = self,
-        }) catch |err| return switch (err) {
+        const looper = Looper.create(allocator, .{ .mux = mux }) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.MuxFailure => error.LooperFailure,
         };
@@ -451,7 +456,8 @@ const ConnectionDaemon = struct {
         // Signal thread stop and wait for it to finish.
         self.shutdown();
         self.actor.join();
-        // Preparation may outlive stop; join it only on the destroying caller.
+        // stop() closes the worker without waiting for DNS or socket setup.
+        // Wait here while the worker's callback context and dependencies are valid.
         if (self.worker) |worker| worker.destroy();
         if (self.connection != null)
             @panic("ConnectionDaemon.destroy() cannot release live connection resources");
@@ -499,13 +505,12 @@ const ConnectionDaemon = struct {
         };
     }
 
-    // Queue connection events outside protocol callbacks, copying borrowed payloads.
-    // Failure notifications may also arrive on background workers.
+    // Copy tunnel settings and environment strings before emit() returns.
+    // Failure subcodes stay borrowed and must outlive queued delivery.
     fn onConnectionEvent(ctx: *anyopaque, event: ConnectionEvent) void {
         const self: *ConnectionDaemon = @ptrCast(@alignCast(ctx));
         switch (event) {
             .established => |success| {
-                // Own the borrowed metadata across the deferred hop.
                 var info = success.info.clone(self.daemon.allocator) catch {
                     onConnectionEvent(ctx, .{ .failed = .{
                         .err_pair = .{ .code = .outOfMemory },
@@ -575,13 +580,13 @@ const ConnectionDaemon = struct {
         }
     }
 
-    // Invoked by ConnectionWorker upon complete setup.
+    // The worker returns the reserved job and its result, including any link.
+    // If the mailbox is closed, this callback must release both.
     fn onConnectionPrepared(raw: *anyopaque, context: *anyopaque, setup: ConnectionSetup) void {
         const self: *ConnectionDaemon = @ptrCast(@alignCast(raw));
         const job: *Job = @ptrCast(@alignCast(context));
         job.* = .{ .message = .{ .setupConnection = setup }, .owned = true };
         self.enqueue(job) catch {
-            setup.deinit();
             job.message.deinit(self.daemon.allocator);
             self.daemon.allocator.destroy(job);
         };
@@ -603,6 +608,8 @@ const ConnectionDaemon = struct {
     // the platform and would otherwise deadlock with that lock held.
     fn onReachability(ctx: ?*anyopaque, reachability: io.ReachabilityInfo) void {
         const self: *ConnectionDaemon = @ptrCast(@alignCast(ctx.?));
+        const log_scope = log.enter(self.daemon.profile.id);
+        defer log_scope.leave();
         self.schedule(.{ .onReachability = reachability }) catch |err| {
             log.writef(.err, "Unable to enqueue reachability: {s}", .{@errorName(err)});
         };
@@ -612,36 +619,11 @@ const ConnectionDaemon = struct {
     // whose locks must be released before calling back into the controller.
     fn onBetterPath(ctx: ?*anyopaque) void {
         const self: *ConnectionDaemon = @ptrCast(@alignCast(ctx.?));
+        const log_scope = log.enter(self.daemon.profile.id);
+        defer log_scope.leave();
         self.schedule(.onBetterPath) catch |err| {
             log.writef(.err, "Unable to enqueue better path: {s}", .{@errorName(err)});
         };
-    }
-
-    /// Copy borrowed input into the mailbox; protocol callbacks run on the actor.
-    fn onPacketsReceived(raw: ?*anyopaque, bytes: [*c]const u8, length: usize, source: [*c]const io.SocketAddress, code: i32) callconv(.c) bool {
-        if (builtin.os.tag != .windows) return false;
-        const attachment: *Looper.Impl.Attachment = @ptrCast(@alignCast(raw.?));
-        const self: *ConnectionDaemon = @ptrCast(@alignCast(attachment.owner.receive_context.?));
-        const receipt = attachment.makeReceipt(bytes, length, source, code) orelse return false;
-        var receipt_copy = receipt;
-        receipt_copy.bytes = self.daemon.allocator.dupe(u8, receipt.bytes) catch {
-            self.onReceivePacketsFailed();
-            return false;
-        };
-        self.schedule(.{ .onPacketsReceived = receipt_copy }) catch |err| {
-            self.daemon.allocator.free(receipt_copy.bytes);
-            if (err == error.OutOfMemory) self.onReceivePacketsFailed();
-            return false;
-        };
-        return attachment.keepReading(receipt);
-    }
-
-    fn onReceivePacketsFailed(self: *ConnectionDaemon) void {
-        self.jobs_mutex.lock();
-        defer self.jobs_mutex.unlock();
-        if (!self.is_running) return;
-        self.packet_receive_failed = true;
-        _ = io_c.pp_mux_wake(self.mux);
     }
 
     //#endregion
@@ -728,20 +710,17 @@ const ConnectionDaemon = struct {
         self.daemon.finishStop();
     }
 
-    fn handleConnectionSetup(self: *ConnectionDaemon, setup: ConnectionSetup) !void {
-        if (self.conn_request != setup.request_id or self.daemon.state != .started) {
-            setup.deinit();
-            return;
-        }
+    fn handleConnectionSetup(self: *ConnectionDaemon, setup: *ConnectionSetup) !void {
+        if (self.conn_request != setup.request_id or self.daemon.state != .started) return;
         // A path notification can overtake DNS/socket preparation. Discard
         // its result and prepare for the latest path before handing off I/O.
         if (self.is_stale_conn_request) {
-            setup.deinit();
             self.conn_request = null;
             if (setup.action == .start and !self.monitor.isReachable()) {
                 self.trackConnectionStatus(.disconnected);
             } else {
-                self.requestConnection(setup.action, setup.tun_info);
+                setup.releaseLink();
+                self.requestConnection(setup.action);
             }
             return;
         }
@@ -750,44 +729,29 @@ const ConnectionDaemon = struct {
         defer if (self.conn_request == setup.request_id) {
             self.conn_request = null;
         };
-        const remote = setup.remote catch |err| {
+        const remote = if (setup.remote) |*value| value else |err| {
             self.handleConnectionRequestFailed(setup.action, err);
             return;
         };
-        const connection = self.connection orelse @panic("handleConnectionSetup but no connection");
-        // Preparation owns the link until attachment or entry to protocol control.
-        errdefer if (remote.link) |link| link.cleanup();
         if (remote.link) |link| {
-            // Passive protocols retain their bind across host socket replacement.
-            if (remote.endpoint == null) self.connection.?.local_port = remote.local_port;
             log.write(.notice, "Link is active");
             log.writef(.info, "Link type is {s}", .{
-                if (remote.endpoint) |value| value.type.raw() else api.IPSocketType.udp.raw(),
+                if (remote.metadata.endpoint) |value| value.type.raw() else api.IPSocketType.udp.raw(),
             });
-            if (connection.daemon_io == .looper) {
-                log.write(.info, "Attach LINK");
-                try self.looper.attach(.{
-                    .pair = .{ .link = link },
-                    .on_read = .{ .context = self, .callback = onLinkRead },
-                    .on_failure = .{ .context = self, .callback = onLinkFailure },
-                });
-            }
+            log.write(.info, "Attach LINK");
+            try self.looper.attach(.{
+                .pair = .{ .link = link },
+                .on_read = .{ .context = self, .callback = onLinkRead },
+                .on_failure = .{ .context = self, .callback = onLinkFailure },
+            });
+            // The looper now owns the link. Completion.deinit() must release
+            // the request settings without closing the link.
+            remote.link = null;
         }
+        // The protocol receives the endpoint without access to the link.
         switch (setup.action) {
-            .start => self.startConnection(remote),
-            .rebind => {
-                const tun = if (setup.tun_info) |info| self.createConnectionTun(info) catch |err| {
-                    // Protocol control has not taken ownership of the prepared link.
-                    if (connection.daemon_io != .looper) setup.deinit();
-                    self.handleConnectionLinkFailed(err);
-                    return;
-                } else null;
-                const rebound = connection.rebind(remote, tun) catch |err| {
-                    self.handleConnectionLinkFailed(err);
-                    return;
-                };
-                if (!rebound) self.handleConnectionLinkFailed(error.UnableToStart);
-            },
+            .start => self.startConnection(remote.metadata),
+            .rebind => |info| try self.installTun(info, .{ .rebind = remote.metadata }),
         }
     }
 
@@ -807,7 +771,7 @@ const ConnectionDaemon = struct {
         switch (event) {
             .established => |success| {
                 self.handleConnectionEstablished(success) catch |err| {
-                    log.writef(.err, "Unable to establish connection: {s}", .{@errorName(err)});
+                    log.writef(.fault, "Unable to establish connection: {s}", .{@errorName(err)});
                     self.handleConnectionFailed(.{
                         .err_pair = .{ .code = partoutCodeForDaemonStartError(err) },
                         .disposition = .reconnect,
@@ -833,13 +797,8 @@ const ConnectionDaemon = struct {
     ) StartError!void {
         if (self.daemon.state != .started) return;
         if (self.daemon.snapshot_publisher.environment.connection_status != .connecting) return;
-        const connection = self.connection orelse @panic("handleConnectionEstablished but no connection");
-
-        const descriptor = try self.createConnectionTun(success.info);
-        // In looper mode the helper already attached TUN. Otherwise commit()
-        // takes ownership on entry, including on failure.
-        if (connection.daemon_io != .looper) try connection.commit(descriptor);
-
+        try self.installTun(success.info, .establish);
+        if (self.daemon.state != .started) return;
         self.trackConnectionStatus(.connected);
     }
 
@@ -852,16 +811,17 @@ const ConnectionDaemon = struct {
             .connecting, .connected => {},
             else => return,
         }
-        if (connection.vtable.rebind == null) {
+        const settings = if (connection.supportsRebind()) info else null;
+        const replacement = settings orelse {
             log.write(.info, "Refresh LINK with a graceful session restart");
             try self.stopConnection(0, .rebind);
             self.clearConnectionTunnel();
             self.trackConnectionStatus(.disconnected);
             return;
-        }
-        log.write(.info, if (info != null) "Refresh LINK and TUN" else "Refresh LINK, retaining TUN and tunnel settings");
-        if (self.looper.isLinkAttached()) try self.looper.detach(.link);
-        self.requestConnection(.rebind, info);
+        };
+        log.write(.info, "Refresh LINK and TUN");
+        if (self.looper.isAttached(.link)) try self.looper.detach(.link);
+        self.requestConnection(.{ .rebind = replacement });
     }
 
     fn handleConnectionLinkFailed(self: *ConnectionDaemon, err: anyerror) void {
@@ -907,7 +867,7 @@ const ConnectionDaemon = struct {
 
     fn handleResumeGate(self: *ConnectionDaemon) void {
         if (self.daemon.state != .started) {
-            log.write(.info, "Ignore resume connection gate, daemon not started");
+            log.write(.debug, "Ignore resume connection gate, daemon not started");
             return;
         }
         log.write(.info, "Resume connection gate now");
@@ -967,10 +927,6 @@ const ConnectionDaemon = struct {
 
     //#region Actor thread - I/O callbacks
 
-    fn handlePacketsReceived(self: *ConnectionDaemon, receipt: Looper.PacketReceipt) void {
-        self.looper.receivePackets(receipt);
-    }
-
     // The event loop invokes looper callbacks on the actor thread. They may run
     // protocol work directly; lifecycle events are queued until loopOnce returns.
 
@@ -1026,23 +982,15 @@ const ConnectionDaemon = struct {
 
     //#region Event loop
 
-    // Mailbox messages enter through perform on the event-loop thread.
-    // Connection finalization also runs on that thread before it exits.
+    // perform() lends a synchronous job until dispatch completes. The actor
+    // frees queued asynchronous jobs, including those discarded during shutdown.
 
     const Job = struct {
-        message: Message = undefined,
+        message: Message,
         owned: bool = false,
         done: bool = false,
         result: Error!void = {},
         next: ?*Job = null,
-        test_task: if (builtin.is_test) ?testing.Task else void = if (builtin.is_test) null else {},
-
-        fn eligible(job: *const Job, owner: *ConnectionDaemon) bool {
-            if (job.owned and job.message == .onPacketsReceived) {
-                return owner.looper.canReceivePackets(job.message.onPacketsReceived);
-            }
-            return true;
-        }
     };
 
     const Message = union(enum) {
@@ -1054,13 +1002,16 @@ const ConnectionDaemon = struct {
         resumeGate,
         onReachability: io.ReachabilityInfo,
         onBetterPath,
-        onPacketsReceived: Looper.PacketReceipt,
+        // The caller lends its context until perform returns.
+        call: struct {
+            context: *anyopaque,
+            callback: *const fn (*ConnectionDaemon, *anyopaque) Error!void,
+        },
 
         // Accepted deferred messages own their payload until job completion.
         fn deinit(self: Message, allocator: std.mem.Allocator) void {
             switch (self) {
-                .onPacketsReceived => |input| allocator.free(input.bytes),
-                .setupConnection => |setup| deinitTunnelInfo(allocator, setup.tun_info),
+                .setupConnection => |setup| setup.deinit(allocator),
                 .onConnectionEvent => |event| switch (event) {
                     .established => |success| deinitTunnelInfo(allocator, success.info),
                     .needs_rebind => |info| deinitTunnelInfo(allocator, info),
@@ -1075,7 +1026,10 @@ const ConnectionDaemon = struct {
         }
     };
 
+    // Establish context once for the actor, including its packet and timer callbacks.
     fn run(self: *ConnectionDaemon) void {
+        const log_scope = log.enter(self.daemon.profile.id);
+        defer log_scope.leave();
         self.jobs_mutex.lock();
         var running = self.is_running;
         self.actor_id = std.Thread.getCurrentId();
@@ -1089,20 +1043,20 @@ const ConnectionDaemon = struct {
         while (running) {
             // Fetch pending jobs if any.
             self.jobs_mutex.lock();
-            running = self.is_running and !self.packet_receive_failed;
+            running = self.is_running;
             _ = io_c.pp_mux_reset_wake(self.mux);
             const last = self.jobs.tail;
             self.jobs_mutex.unlock();
 
-            // Drain eligible jobs, leaving paused packets queued. Yield for timers
+            // Drain control jobs. Yield for I/O and timers
             // after the mailbox limit, even if more jobs are waiting.
-            var remaining = self.looper.mailbox_job_limit;
+            var remaining = self.looper.options.max_read_count;
             var pending = self.takeJob(&running, &remaining);
             while (pending) |job| {
                 const was_last = job == last;
 
                 // Run jobs if thread is still running.
-                const result = if (running) self.executeJob(job) else error.Closed;
+                const result = if (running) self.dispatch(&job.message) else error.Closed;
                 result catch |err| {
                     switch (err) {
                         error.Closed => log.write(.debug, "Discard connection event loop job, loop closed"),
@@ -1117,7 +1071,7 @@ const ConnectionDaemon = struct {
 
             // Wait for new jobs or I/O.
             var maybe_failure: ?io.Failure = null;
-            const should_loop = self.looper.loopOnce(&maybe_failure);
+            const should_loop = self.looper.loopOnce(null, &maybe_failure);
             if (should_loop) {
                 if (maybe_failure) |failure| log.writef(.err, "Connection I/O failed: .{}", .{failure});
             }
@@ -1131,8 +1085,7 @@ const ConnectionDaemon = struct {
 
         // Signal finalization to close job submissions.
         self.jobs_mutex.lock();
-        const unexpected_exit = (loop_terminated or self.packet_receive_failed) and self.is_running;
-        if (self.packet_receive_failed) loop_failure = .{ .system = error.OutOfMemory };
+        const unexpected_exit = loop_terminated and self.is_running;
         self.is_running = false;
         var pending = self.jobs.takeAll();
         self.jobs_mutex.unlock();
@@ -1164,33 +1117,21 @@ const ConnectionDaemon = struct {
     fn takeJob(self: *ConnectionDaemon, running: *bool, remaining: *usize) ?*Job {
         self.jobs_mutex.lock();
         defer self.jobs_mutex.unlock();
-        running.* = self.is_running and !self.packet_receive_failed;
+        running.* = self.is_running;
         if (!running.*) return null;
         if (remaining.* == 0) {
             _ = io_c.pp_mux_wake(self.mux);
             return null;
         }
-        const job = self.jobs.removeWhere(self, Job.eligible) orelse return null;
+        const job = self.jobs.take() orelse return null;
         remaining.* -= 1;
         return job;
     }
 
-    fn executeJob(self: *ConnectionDaemon, job: *const Job) Error!void {
-        if (builtin.is_test) {
-            if (job.test_task) |task| return task.callback(self, task.context);
-        }
-        return self.dispatch(job.message);
-    }
-
     fn completeJob(self: *ConnectionDaemon, job: *Job, result: Error!void) bool {
-        if (result) |_| {} else |err| {
-            if (job.owned and err == error.Closed and job.message == .setupConnection) {
-                job.message.setupConnection.deinit();
-            }
-        }
         const owned = job.owned;
         self.jobs_mutex.lock();
-        const still_running = self.is_running and !self.packet_receive_failed;
+        const still_running = self.is_running;
         if (!owned) {
             job.result = result;
             job.done = true;
@@ -1206,18 +1147,19 @@ const ConnectionDaemon = struct {
     }
 
     fn schedule(self: *ConnectionDaemon, message: Message) !void {
+        std.debug.assert(message != .call);
         const job = try self.daemon.allocator.create(Job);
         errdefer self.daemon.allocator.destroy(job);
         job.* = .{ .message = message, .owned = true };
         try self.enqueue(job);
     }
 
-    // Ownership transfers to the event loop only when enqueue succeeds.
-    // Preallocated worker completions can use this path without allocating.
+    // On success the actor completes the job and frees it only if job.owned.
+    // On failure the sender remains responsible for the job and its payload.
     fn enqueue(self: *ConnectionDaemon, job: *Job) error{Closed}!void {
         self.jobs_mutex.lock();
         defer self.jobs_mutex.unlock();
-        if (!self.is_running or self.packet_receive_failed) return error.Closed;
+        if (!self.is_running) return error.Closed;
 
         self.jobs.append(job);
         _ = io_c.pp_mux_wake(self.mux);
@@ -1225,18 +1167,18 @@ const ConnectionDaemon = struct {
 
     fn perform(self: *ConnectionDaemon, message: Message) Error!void {
         self.jobs_mutex.lock();
-        if (!self.is_running or self.packet_receive_failed) {
+        if (!self.is_running) {
             self.jobs_mutex.unlock();
             return error.Closed;
         }
+        var job = Job{ .message = message };
         // Nested calls execute inline, outside the mailbox lock.
         if (self.isCurrentThread()) {
             self.jobs_mutex.unlock();
-            return self.dispatch(message);
+            return self.dispatch(&job.message);
         }
         defer self.jobs_mutex.unlock();
 
-        var job = Job{ .message = message };
         self.jobs.append(&job);
         _ = io_c.pp_mux_wake(self.mux);
         while (!job.done) self.jobs_condition.wait(&self.jobs_mutex);
@@ -1253,17 +1195,17 @@ const ConnectionDaemon = struct {
 
     // Controls use plain verbs; incoming on... callbacks enqueue messages.
     // Dispatch invokes handle... methods on the actor; helpers use ordinary names.
-    fn dispatch(self: *ConnectionDaemon, message: Message) Error!void {
-        switch (message) {
+    fn dispatch(self: *ConnectionDaemon, message: *Message) Error!void {
+        switch (message.*) {
             .start => try self.handleStart(),
             .hold => self.handleStop(.preserve_environment),
             .stop => self.handleStop(.clear_environment),
-            .setupConnection => |setup| self.handleConnectionSetup(setup) catch |err| self.handleConnectionRequestFailed(setup.action, err),
+            .setupConnection => |*setup| self.handleConnectionSetup(setup) catch |err| self.handleConnectionRequestFailed(setup.action, err),
             .onConnectionEvent => |event| self.handleConnectionEvent(event),
             .resumeGate => self.handleResumeGate(),
             .onReachability => |reachability| self.handleReachability(reachability),
             .onBetterPath => self.handleBetterPath(),
-            .onPacketsReceived => |receipt| self.handlePacketsReceived(receipt),
+            .call => |call| try call.callback(self, call.context),
         }
     }
 
@@ -1285,7 +1227,7 @@ const ConnectionDaemon = struct {
             .factory = self.factory,
         });
         errdefer connection.destroy();
-        const worker = if (connection.daemon_io != .none)
+        const worker = if (connection.daemon_io == .looper)
             try ConnectionWorker.create(
                 self.daemon.allocator,
                 self.resolver,
@@ -1308,8 +1250,8 @@ const ConnectionDaemon = struct {
         self.connection = null;
     }
 
-    // Runs as one actor operation; shutdown quiesces protocol activity before
-    // detaching I/O and releasing protocol state.
+    // Give the protocol a chance to send final packets before detaching
+    // looper-owned I/O. stop() then releases any connection-owned I/O.
     fn stopConnection(
         self: *ConnectionDaemon,
         timeout_ms: u32,
@@ -1318,7 +1260,7 @@ const ConnectionDaemon = struct {
         const connection = self.connection orelse @panic("stopConnection but no connection");
         self.conn_request = null;
         connection.shutdown(reason);
-        if (self.looper.isLinkAttached()) {
+        if (self.looper.isAttached(.link)) {
             // Attempt shutdown writes before detaching, without running callbacks or waiting.
             const failure = self.looper.flushWrites(.link) catch |err| blk: {
                 log.writef(.err, "Unable to flush shutdown packets: {s}", .{@errorName(err)});
@@ -1333,18 +1275,18 @@ const ConnectionDaemon = struct {
     }
 
     fn detachLooperSides(self: *ConnectionDaemon) Looper.DetachError!void {
-        if (self.looper.isTunAttached()) try self.looper.detach(.tun);
-        if (self.looper.isLinkAttached()) try self.looper.detach(.link);
+        if (self.looper.isAttached(.tun)) try self.looper.detach(.tun);
+        if (self.looper.isAttached(.link)) try self.looper.detach(.link);
     }
 
     fn evaluateConnection(self: *ConnectionDaemon, force: bool) void {
         if (self.daemon.state != .started) {
-            log.write(.info, "Ignore evaluation, daemon not started");
+            log.write(.debug, "Ignore evaluation, daemon not started");
             return;
         }
         _ = self.connection orelse @panic("evaluateConnection but no connection");
         if (self.conn_request != null) {
-            log.write(.debug, "Ignore evaluation, another one pending");
+            log.write(.info, "Ignore evaluation, another one pending");
             return;
         }
 
@@ -1358,18 +1300,18 @@ const ConnectionDaemon = struct {
         _ = self.gate.setEnabled(false);
 
         log.write(.notice, "Start connection");
-        self.requestConnection(.start, null);
+        self.requestConnection(.start);
     }
 
-    fn requestConnection(self: *ConnectionDaemon, action: ConnectionAction, tun_info: ?api.TunnelRemoteInfoWrapper) void {
+    fn requestConnection(self: *ConnectionDaemon, action: ConnectionAction) void {
         if (self.conn_request != null) return;
-        self.submitConnectionRequest(action, tun_info) catch |err| self.handleConnectionRequestFailed(action, err);
+        self.submitConnectionRequest(action) catch |err| self.handleConnectionRequestFailed(action, err);
     }
 
-    fn submitConnectionRequest(self: *ConnectionDaemon, action: ConnectionAction, tun_info: ?api.TunnelRemoteInfoWrapper) !void {
-        const connection = self.connection orelse @panic("submitConnectionRequest but no connection");
-        const info = try cloneTunnelInfo(self.daemon.allocator, tun_info);
-        errdefer deinitTunnelInfo(self.daemon.allocator, info);
+    fn submitConnectionRequest(self: *ConnectionDaemon, action: ConnectionAction) !void {
+        if (self.connection == null) @panic("submitConnectionRequest but no connection");
+        var owned_action = try action.clone(self.daemon.allocator);
+        errdefer owned_action.deinit(self.daemon.allocator);
 
         const request_id = self.next_conn_request;
         self.next_conn_request += 1;
@@ -1382,9 +1324,8 @@ const ConnectionDaemon = struct {
             // Connections without daemon-owned I/O need no blocking preparation.
             try self.schedule(.{ .setupConnection = .{
                 .request_id = request_id,
-                .action = action,
+                .action = owned_action,
                 .remote = .{},
-                .tun_info = info,
             } });
             return;
         };
@@ -1395,41 +1336,70 @@ const ConnectionDaemon = struct {
         const options = self.daemon.options.connection_options;
         try worker.submit(.{
             .request_id = request_id,
-            .action = action,
-            .local_port = connection.local_port,
+            .action = owned_action,
             .reachability = self.factory.currentReachability(),
             .connect_udp = options.connect_udp,
             .dns_timeout = options.dns_timeout,
             .link_activity_timeout = options.link_activity_timeout,
-            .tun_info = info,
         }, job);
     }
 
-    // Return connection-owned TUN, or a borrowed descriptor after looper attachment.
-    fn createConnectionTun(self: *ConnectionDaemon, info: api.TunnelRemoteInfoWrapper) StartError!io.TunDescriptor {
-        const connection = self.connection orelse @panic("createConnectionTun but no connection");
+    const TunAction = union(enum) {
+        establish,
+        rebind: RemoteDescriptor,
+    };
+
+    fn installTun(self: *ConnectionDaemon, info: api.TunnelRemoteInfoWrapper, action: TunAction) StartError!void {
         const tunnel = self.daemon.controller.setTunnelSettings(info) catch |err| {
             log.writef(.fault, "Unable to establish tunnel settings: {s}", .{@errorName(err)});
             return error.TunNotAvailable;
         };
-        errdefer tunnel.destroy();
-        const descriptor = tunnel.tunDescriptor() catch return error.TunNotAvailable;
-        if (connection.daemon_io == .looper) {
-            if (self.looper.isTunAttached()) self.looper.detach(.tun) catch return error.TunNotAvailable;
-            log.write(.info, "Attach TUN");
-            self.looper.attach(.{
-                .pair = .{ .tun = descriptor },
-                .on_read = .{ .context = self, .callback = onTunnelRead },
-                .on_failure = .{ .context = self, .callback = onTunnelFailure },
-            }) catch return error.TunNotAvailable;
+        // The controller can synchronously hold or stop the daemon and destroy
+        // the connection. We still own the TUN returned by that callback.
+        if (self.daemon.state != .started) {
+            tunnel.destroy();
+            return;
         }
-        return descriptor;
+        const connection = self.connection orelse @panic("installTun but no connection");
+        const tun = tunnel.tunDescriptor() catch {
+            tunnel.destroy();
+            return error.TunNotAvailable;
+        };
+        switch (action) {
+            // commit() consumes the TUN even on failure. attachOwnedTun()
+            // transfers it to the looper on success and releases it on failure.
+            .establish => switch (connection.daemon_io) {
+                .connection => try connection.commit(tun),
+                .looper => try self.attachOwnedTun(tun),
+            },
+            .rebind => |remote| switch (connection.daemon_io) {
+                .connection => {
+                    // Neither a false result nor an error returns ownership to the daemon.
+                    if (!try connection.rebindConnection(tun)) return error.UnableToStart;
+                },
+                .looper => {
+                    try self.attachOwnedTun(tun);
+                    // If the protocol rejects the refresh, stopConnection() detaches both sides.
+                    if (!try connection.rebindLooper(remote)) return error.UnableToStart;
+                },
+            },
+        }
+    }
+
+    // Consume TUN on entry, including when detach or attachment fails.
+    fn attachOwnedTun(self: *ConnectionDaemon, tun: io.TunDescriptor) error{TunNotAvailable}!void {
+        errdefer tun.cleanup();
+        if (self.looper.isAttached(.tun)) self.looper.detach(.tun) catch return error.TunNotAvailable;
+        log.write(.info, "Attach TUN");
+        self.looper.attach(.{
+            .pair = .{ .tun = tun },
+            .on_read = .{ .context = self, .callback = onTunnelRead },
+            .on_failure = .{ .context = self, .callback = onTunnelFailure },
+        }) catch return error.TunNotAvailable;
     }
 
     fn startConnection(self: *ConnectionDaemon, remote: RemoteDescriptor) void {
         const connection = self.connection orelse @panic("startConnection but no connection");
-        // Start on the actor, detaching any looper-owned link on failure.
-        // Entering start transfers a connection-owned link, even on failure.
         const result = connection.start(remote) catch |err| {
             log.writef(.err, "Unable to start connection: {s}", .{@errorName(err)});
             _ = self.daemon.handleStartError(switch (err) {
@@ -1468,13 +1438,13 @@ const ConnectionDaemon = struct {
 
     fn scheduleResumeGate(self: *ConnectionDaemon) void {
         if (self.daemon.state != .started) {
-            log.write(.info, "Ignore resume connection gate, daemon not started");
+            log.write(.debug, "Ignore resume connection gate, daemon not started");
             return;
         }
         const delay_ms = self.daemon.options.reconnection_delay_ms;
         log.writef(.info, "Resume connection gate in {} milliseconds", .{delay_ms});
 
-        // Contextually cancels the previous attempt
+        // Successful scheduling replaces any pending resume timer.
         self.looper.scheduleTimer(&self.resume_gate_timer, delay_ms, .{
             .context = self,
             .callback = onResumeGate,
@@ -1579,6 +1549,7 @@ fn partoutCodeForDaemonStartError(err: StartError) api.PartoutErrorCode {
         error.AlreadyStarted,
         error.Closed,
         error.IdGeneration,
+        error.InvalidArgs,
         error.LooperFailure,
         error.UnableToStart,
         => .unhandled,
@@ -1594,13 +1565,8 @@ fn partoutCodeForLooperFailure(opt_failure: ?io.Failure) ?api.PartoutErrorCode {
 }
 
 pub const testing = struct {
-    const Task = struct {
-        context: *anyopaque,
-        callback: *const fn (*ConnectionDaemon, *anyopaque) Error!void,
-    };
     pub const perform = ConnectionDaemon.perform;
     pub const schedule = ConnectionDaemon.schedule;
-    pub const onReceivePacketsFailed = ConnectionDaemon.onReceivePacketsFailed;
     pub const isCurrentThread = ConnectionDaemon.isCurrentThread;
     pub const codeForDaemonStartError = partoutCodeForDaemonStartError;
     pub const codeForLooperFailure = partoutCodeForLooperFailure;
@@ -1630,22 +1596,8 @@ pub const testing = struct {
                 return callback(owner, request.context);
             }
         };
-        self.jobs_mutex.lock();
-        if (self.isCurrentThread()) {
-            self.jobs_mutex.unlock();
-            return callback(self, context);
-        }
-        defer self.jobs_mutex.unlock();
-        if (!self.is_running) return error.Closed;
         var request = Request{ .context = context };
-        var job = ConnectionDaemon.Job{ .test_task = .{
-            .context = &request,
-            .callback = Request.call,
-        } };
-        self.jobs.append(&job);
-        _ = io_c.pp_mux_wake(self.mux);
-        while (!job.done) self.jobs_condition.wait(&self.jobs_mutex);
-        return job.result;
+        return self.perform(.{ .call = .{ .context = &request, .callback = Request.call } });
     }
 };
 

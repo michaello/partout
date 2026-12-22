@@ -1,0 +1,266 @@
+// SPDX-FileCopyrightText: 2026 Davide De Rosa
+//
+// SPDX-License-Identifier: GPL-3.0
+
+#include <partout/extensions/ModuleExtensions.h>
+#include <partout/tunnel/Tunnel.h>
+#include <cassert>
+#include <algorithm>
+#include <functional>
+
+namespace {
+class Backend final : public Partout::TunnelStrategy {
+public:
+    std::vector<Partout::Models::TunnelSnapshot> snapshots;
+    std::map<std::string, Partout::PartoutError> errors;
+    std::optional<Partout::TunnelCredentials> credentials;
+    std::vector<std::string> connections;
+    unsigned saves = 0;
+    bool canceled = false;
+    std::exception_ptr failure;
+
+    std::vector<Partout::Models::TunnelSnapshot> Fetch() override {
+        if (failure) std::rethrow_exception(failure);
+        return snapshots;
+    }
+
+    std::map<std::string, Partout::PartoutError> ObservationErrors() const override {
+        return errors;
+    }
+
+    std::shared_ptr<std::map<std::string, std::string>> values =
+        std::make_shared<std::map<std::string, std::string>>();
+
+    std::optional<Partout::TunnelEnvironment> Environment(const std::string &id) const override {
+        return Partout::TunnelEnvironment(
+            [values = values, id](const std::string &key) -> std::optional<std::string> {
+                const auto it = values->find(id + "." + key);
+                if (it == values->end()) return std::nullopt;
+                return it->second;
+            },
+            [values = values, id](const std::string &key) {
+                values->erase(id + "." + key);
+                return true;
+            }
+        );
+    }
+
+    void Save(const Partout::Models::TaggedProfile &profile) override {
+        ++saves;
+        Partout::Models::TunnelSnapshot snapshot{};
+        snapshot.id = profile.id;
+        snapshot.status.value = Partout::Models::TunnelStatus::inactive;
+        const auto existing = std::find_if(snapshots.begin(), snapshots.end(), [&](const auto &item) {
+            return item.id == profile.id;
+        });
+        if (existing == snapshots.end()) {
+            snapshots.push_back(snapshot);
+            return;
+        }
+        *existing = snapshot;
+    }
+
+    void Connect(const std::string &id) override {
+        connections.push_back(id);
+        SetStatus(id, Partout::Models::TunnelStatus::activating);
+    }
+
+    void ConnectWithCredentials(const std::string &id, const Partout::TunnelCredentials &value) override {
+        credentials = value;
+        Connect(id);
+    }
+
+    void Disconnect(const std::string &id) override {
+        SetStatus(id, Partout::Models::TunnelStatus::deactivating);
+    }
+
+    void Remove(const std::string &id) override {
+        snapshots.erase(std::remove_if(snapshots.begin(), snapshots.end(), [&](const auto &snapshot) {
+            return snapshot.id == id;
+        }), snapshots.end());
+    }
+
+    void Cancel() noexcept override {
+        canceled = true;
+    }
+
+    void SetStatus(const std::string &id, Partout::Models::TunnelStatus::eTunnelStatus status) {
+        for (auto &snapshot : snapshots) {
+            if (snapshot.id != id) continue;
+            snapshot.status.value = status;
+            snapshot.isEnabled = status != Partout::Models::TunnelStatus::inactive;
+            return;
+        }
+        throw std::runtime_error("Missing test registration");
+    }
+};
+
+Partout::Models::TaggedProfile Profile(const std::string &id) {
+    Partout::Models::TaggedProfile profile{};
+    profile.id = id;
+    return profile;
+}
+
+void Throws(const std::function<void()> &operation) {
+    bool threw = false;
+    try {
+        operation();
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    assert(threw);
+}
+}
+
+using namespace Partout;
+
+int main() {
+    auto backend = std::make_unique<Backend>();
+    auto *native = backend.get();
+    Tunnel tunnel(std::move(backend));
+    const auto first = Profile("first");
+    const auto second = Profile("second");
+    tunnel.Save(first);
+    tunnel.Save(second);
+    tunnel.Save(first);
+    assert(native->snapshots.size() == 2);
+    tunnel.Fetch();
+    assert(tunnel.AllEnvironments().size() == 2);
+    assert(!tunnel.Environment("missing"));
+    const auto environment = tunnel.Environment(first.id);
+    assert(environment && !environment->EnvironmentData("dataCount"));
+    const auto key = TunnelEnvironmentKeys::OpenVPN::ServerConfiguration;
+    assert(!environment->EnvironmentValue(key));
+    (*native->values)["first.OpenVPN.serverConfiguration"] = R"({"mtu":1400})";
+    const auto configuration = environment->EnvironmentValue(key);
+    assert(configuration && configuration->mtu == 1400);
+    (*native->values)["second.OpenVPN.serverConfiguration"] = "null";
+    assert(environment->RemoveEnvironmentValue(key));
+    assert(!environment->EnvironmentData(key.name));
+    assert(environment->RemoveEnvironmentValue(key.name));
+    assert(tunnel.Environment(second.id)->EnvironmentData(key.name) == "null");
+    (*native->values)["first.dataCount"] = R"({"received":3,"sent":4})";
+    const auto count = environment->EnvironmentValue<Models::DataCount>("dataCount");
+    assert(count && count->received == 3 && count->sent == 4);
+    assert(!tunnel.Environment(second.id)->EnvironmentData("dataCount"));
+    (*native->values)["first.dataCount"] = "null";
+    assert(environment->EnvironmentData("dataCount") == "null");
+    assert(!environment->EnvironmentValue<Models::DataCount>("dataCount"));
+    native->SetStatus(first.id, Models::TunnelStatus::active);
+    Throws([&] {
+        tunnel.Save(first);
+    });
+
+    // Handover waits for observed disconnection and never persists login data.
+    TunnelCredentials credentials{};
+    credentials.username = "user";
+    credentials.password = "one-time";
+    tunnel.Connect(second, credentials);
+    assert(tunnel.PendingProfile() == second.id);
+    Throws([&] {
+        tunnel.Save(first);
+    });
+    assert(native->connections.empty());
+    tunnel.Advance();
+    assert(native->connections.empty());
+    native->SetStatus(first.id, Models::TunnelStatus::inactive);
+    tunnel.Advance();
+    assert(native->connections == std::vector<std::string>{second.id});
+    assert(native->credentials->password == "one-time");
+    assert(native->saves == 4);
+    Throws([&] {
+        tunnel.Save(first);
+    });
+    native->SetStatus(second.id, Models::TunnelStatus::active);
+    tunnel.Advance();
+    assert(!tunnel.PendingProfile());
+    tunnel.Save(first);
+
+    // A third-party strategy cannot leak an untyped exception through Tunnel.
+    native->failure = std::make_exception_ptr(std::runtime_error("PRIVATE_SECRET"));
+    try {
+        tunnel.Fetch();
+        assert(false);
+    } catch (const PartoutError &error) {
+        assert(error.Code().value == Models::PartoutErrorCode::unhandled);
+        assert(error.reason);
+        try {
+            std::rethrow_exception(error.reason);
+        } catch (const std::runtime_error &cause) {
+            assert(std::string(cause.what()) == "PRIVATE_SECRET");
+        }
+        assert(std::string(error.what()).find("PRIVATE_SECRET") == std::string::npos);
+    }
+    native->failure = {};
+
+    // An unobservable registration must not be treated as an absent one.
+    native->errors.insert_or_assign(first.id, Partout::PartoutError({Partout::Models::PartoutErrorCode::ioFailure}));
+    Throws([&] {
+        tunnel.Save(first);
+    });
+    Throws([&] {
+        tunnel.Connect(first);
+    });
+    Throws([&] {
+        tunnel.Remove(first.id);
+    });
+    const auto cause = std::make_exception_ptr(std::runtime_error("PRIVATE_SECRET"));
+    native->errors.insert_or_assign(first.id, PartoutError({Models::PartoutErrorCode::timeout}, {}, cause));
+    for (const auto &action : std::vector<std::function<void()>>{
+        [&] { tunnel.Save(first); }, [&] { tunnel.Connect(first); }, [&] { tunnel.Remove(first.id); }
+    }) {
+        try {
+            action();
+            assert(false);
+        } catch (const PartoutError &error) {
+            assert(error.Code().value == Models::PartoutErrorCode::timeout && error.reason == cause);
+        }
+    }
+    native->errors.clear();
+
+    // A newer request supersedes the pending handover, including credentials.
+    tunnel.Connect(first, credentials);
+    tunnel.Connect(second);
+    native->SetStatus(second.id, Models::TunnelStatus::inactive);
+    native->credentials.reset();
+    tunnel.Advance();
+    assert(native->connections.back() == second.id);
+    assert(!native->credentials);
+    native->SetStatus(second.id, Models::TunnelStatus::inactive);
+    Throws([&] {
+        tunnel.Advance();
+    });
+    tunnel.Save(first);
+
+    // Connect installs a new profile; removal waits for native disconnection.
+    const auto third = Profile("third");
+    tunnel.Connect(third);
+    assert(native->connections.back() == third.id);
+    assert(tunnel.PendingProfile() == third.id);
+    tunnel.Remove(third.id);
+    assert(!tunnel.PendingProfile());
+    assert(native->snapshots.size() == 3);
+    tunnel.Advance();
+    assert(native->snapshots.size() == 3);
+    native->SetStatus(third.id, Models::TunnelStatus::inactive);
+    tunnel.Advance();
+    assert(native->snapshots.size() == 2);
+
+    assert(!tunnel.Environment(third.id));
+
+    // Cancellation ends management without asking the backend to disconnect.
+    tunnel.Connect(first);
+    tunnel.Cancel();
+    assert(native->canceled);
+    Throws([&] {
+        tunnel.Advance();
+    });
+    Throws([&] {
+        tunnel.Save(first);
+    });
+    Throws([&] {
+        tunnel.Connect(second);
+    });
+    assert(native->snapshots.front().status.value == Models::TunnelStatus::activating);
+    return 0;
+}

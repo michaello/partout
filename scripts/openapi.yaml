@@ -283,6 +283,85 @@ components:
       type: integer
     JSONValue:
       type: object
+    LogContext:
+      description: Metadata associated with a log record.
+      additionalProperties: false
+      properties:
+        category:
+          description: Optional logging category.
+          type: string
+        profileId:
+          description: Optional profile identity.
+          $ref: "#/components/schemas/UniqueID"
+      type: object
+    LogLevel:
+      description: Log severity, ordered from most to least severe.
+      enum:
+        - 0
+        - 1
+        - 2
+        - 3
+        - 4
+      type: integer
+      x-enum-varnames:
+        - fault
+        - error
+        - notice
+        - info
+        - debug
+    LogLine:
+      description: A runtime-redacted live log record.
+      additionalProperties: false
+      properties:
+        context:
+          description: Optional metadata associated with this record.
+          $ref: "#/components/schemas/LogContext"
+        level:
+          description: Severity from 0 (fault) through 4 (debug).
+          $ref: "#/components/schemas/LogLevel"
+        message:
+          type: string
+        timestampMs:
+          $ref: "#/components/schemas/Int64"
+      required:
+        - level
+        - message
+        - timestampMs
+      type: object
+    LogOptions:
+      description: Local logging settings.
+      additionalProperties: false
+      properties:
+        format:
+          description: Log line format shared by persisted and live output.
+          type: string
+        maxLevel:
+          description: Maximum level beyond which messages are filtered out.
+          $ref: "#/components/schemas/LogLevel"
+        maxSize:
+          description: Maximum file size in bytes; zero uses the native default.
+          $ref: "#/components/schemas/UInt64"
+        maxAge:
+          description: Maximum age in seconds of archived files and live history; zero disables age-based pruning.
+          $ref: "#/components/schemas/UInt64"
+        maxHistoryLines:
+          description: Maximum retained live-history entries (at least one).
+          $ref: "#/components/schemas/UInt64"
+        maxHistoryBytes:
+          description: Maximum retained live-history bytes.
+          $ref: "#/components/schemas/UInt64"
+        maxPendingBytes:
+          description: Maximum queued bytes before flushing.
+          $ref: "#/components/schemas/UInt64"
+      required:
+        - format
+        - maxLevel
+        - maxSize
+        - maxAge
+        - maxHistoryLines
+        - maxHistoryBytes
+        - maxPendingBytes
+      type: object
     ModuleType:
       enum:
         - Custom
@@ -881,6 +960,7 @@ components:
         - openVPN
         - wireGuard
         - authentication
+        - conflict
         - crypto
         - decoding
         - dnsFailure
@@ -912,6 +992,7 @@ components:
         - openVPN
         - wireGuard
         - authentication
+        - conflict
         - crypto
         - decoding
         - dnsFailure
@@ -942,6 +1023,7 @@ components:
         - OpenVPN error; payload contains an OpenVPNErrorCode in subCode.
         - WireGuard error; payload contains a WireGuardErrorCode in subCode.
         - Authentication failure.
+        - The requested change conflicts with an existing resource or its current state.
         - Crypto error.
         - Decoding error.
         - DNS resolution failure.
@@ -949,8 +1031,8 @@ components:
         - File descriptor is not available.
         - Some modules are incompatible (`userInfo` is an array of incompatible ``Module``).
         - A module is incomplete (`userInfo` is the incomplete ``ModuleBuilder`` ID).
-        - Invalid field.
-        - Invalid value.
+        - A required field is missing or a field failed validation.
+        - A value or state is invalid for the requested operation.
         - I/O failure.
         - Unable to add keychain item.
         - Keychain item not found.

@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-3.0
 
 const std = @import("std");
+const partout_c = @import("partout_c");
 const source = @import("source");
+
 const ffi = source.ffi;
 
 const logging = source.core_logging;
@@ -16,7 +18,7 @@ const CapturingLogger = struct {
     var message: [256]u8 = undefined;
     var message_len: usize = 0;
 
-    fn log(_: ?*anyopaque, _: c_int, raw_message: [*:0]const u8) callconv(.c) void {
+    fn log(_: ?*anyopaque, _: c_int, _: ?*const partout_c.partout_log_context, raw_message: [*:0]const u8) callconv(.c) void {
         const value = std.mem.span(raw_message);
         message_len = @min(value.len, message.len);
         @memcpy(message[0..message_len], value[0..message_len]);
@@ -45,7 +47,7 @@ test "DNS resolver times out and caps abandoned queries" {
     const allocator = std.testing.allocator;
     const max_pending_queries = resolver.testing.maxPendingQueries;
     var dns = PlatformDNS.init();
-    logging.init(false, CapturingLogger.log, null);
+    logging.init(logging.default_options, false, CapturingLogger.log, null);
     defer logging.deinit();
     HangingResolver.release.store(false, .release);
     defer {

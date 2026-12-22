@@ -10,12 +10,19 @@ const helpers = @import("source").abi_helpers;
 const api = core.api;
 const partout_c = helpers.partout_c;
 const CompletionCode = partout_c.partout_completion_code;
-const InitArgs = partout_c.partout_init_args;
+const LoggingOptions = partout_c.partout_log_options;
 
 test "ABI structs stay C-sized" {
-    try std.testing.expect(@offsetOf(InitArgs, "logs_private_data") == 0);
-    try std.testing.expect(@offsetOf(InitArgs, "logger_fn") == @sizeOf(?*anyopaque));
-    try std.testing.expect(@offsetOf(InitArgs, "logger_ctx") == 2 * @sizeOf(?*anyopaque));
+    try std.testing.expect(@offsetOf(LoggingOptions, "level") == 0);
+    try std.testing.expect(@offsetOf(LoggingOptions, "private_data") == @sizeOf(c_int));
+    try std.testing.expect(@offsetOf(LoggingOptions, "format") == std.mem.alignForward(usize, @sizeOf(c_int) + @sizeOf(bool), @alignOf(?*anyopaque)));
+    try std.testing.expect(@offsetOf(LoggingOptions, "max_file_bytes") == std.mem.alignForward(usize, @offsetOf(LoggingOptions, "format") + @sizeOf(?*anyopaque), @alignOf(u64)));
+    try std.testing.expect(@offsetOf(LoggingOptions, "max_age_seconds") == @offsetOf(LoggingOptions, "max_file_bytes") + @sizeOf(u64));
+    try std.testing.expect(@offsetOf(LoggingOptions, "max_history_lines") == @offsetOf(LoggingOptions, "max_age_seconds") + @sizeOf(u64));
+    try std.testing.expect(@offsetOf(LoggingOptions, "max_history_bytes") == @offsetOf(LoggingOptions, "max_history_lines") + @sizeOf(u64));
+    try std.testing.expect(@offsetOf(LoggingOptions, "max_pending_bytes") == @offsetOf(LoggingOptions, "max_history_bytes") + @sizeOf(u64));
+    try std.testing.expect(@offsetOf(LoggingOptions, "callback") == @offsetOf(LoggingOptions, "max_pending_bytes") + @sizeOf(u64));
+    try std.testing.expect(@offsetOf(LoggingOptions, "ctx") == @offsetOf(LoggingOptions, "callback") + @sizeOf(?*anyopaque));
     try std.testing.expect(@sizeOf(CompletionCode) == @sizeOf(c_int));
 }
 

@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: GPL-3.0
 
 const std = @import("std");
+const partout_c = @import("partout_c");
 const builtin = @import("builtin");
 
 const source = @import("source");
 const api = source.core_api;
+
 const crypto_c = source.ffi.crypto;
 const logging = source.core_logging;
 const util = source.core.util;
@@ -18,7 +20,7 @@ const CapturingLogger = struct {
     var message: [256]u8 = undefined;
     var message_len: usize = 0;
 
-    fn log(_: ?*anyopaque, new_level: c_int, raw_message: [*:0]const u8) callconv(.c) void {
+    fn log(_: ?*anyopaque, new_level: c_int, _: ?*const partout_c.partout_log_context, raw_message: [*:0]const u8) callconv(.c) void {
         const value = std.mem.span(raw_message);
         level = new_level;
         message_len = @min(value.len, message.len);
@@ -50,11 +52,11 @@ test "crypto function table follows the selected backend" {
 
     if (@hasDecl(crypto_c, "PARTOUT_CRYPTO_OPENSSL")) {
         const openssl = try api.cryptoFunctionTable(.openssl);
-        try std.testing.expectEqualStrings("openssl", std.mem.span(openssl.name));
+        try std.testing.expectEqualStrings("OpenSSL", std.mem.span(openssl.name));
     }
     if (@hasDecl(crypto_c, "PARTOUT_CRYPTO_MBEDTLS")) {
         const mbedtls = try api.cryptoFunctionTable(.mbedtls);
-        try std.testing.expectEqualStrings("mbed", std.mem.span(mbedtls.name));
+        try std.testing.expectEqualStrings("MbedTLS", std.mem.span(mbedtls.name));
         if (supports_native_crypto_backend) {
             const native = try api.cryptoFunctionTable(.native);
             const expected_name = if (builtin.os.tag == .windows) "BCrypt" else "CommonCrypto";
@@ -77,7 +79,7 @@ test "unavailable crypto backend logs and falls back to default" {
     const fallback = api.defaultCryptoBackend();
     const expected = try api.cryptoFunctionTable(fallback);
 
-    logging.init(false, CapturingLogger.log, null);
+    logging.init(logging.default_options, false, CapturingLogger.log, null);
     defer logging.deinit();
     const actual = try api.cryptoFunctionTable(requested);
 

@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: GPL-3.0
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
 const ffi = @import("../c/exports.zig");
 
 const core = @import("../core/exports.zig");
@@ -54,7 +54,7 @@ pub fn noopSocketFactory() net.SocketFactory {
     return .{ .vtable = &noop_socket_factory_vtable };
 }
 
-const noop_socket_factory_vtable = net.SocketFactory.VTable{
+pub const noop_socket_factory_vtable = net.SocketFactory.VTable{
     .configure_sockets = noopConfigureSockets,
     .current_reachability = noopSocketFactoryCurrentReachability,
     .create = noopSocketFactoryCreate,
@@ -68,7 +68,6 @@ fn noopSocketFactoryCreate(
     _: ?*anyopaque,
     _: std.mem.Allocator,
     _: ?api.ExtendedEndpoint,
-    _: u16,
     _: ?net.ReachabilityInfo,
     _: c_int,
 ) net.SocketFactory.Error!net.LinkDescriptor {
@@ -221,6 +220,7 @@ pub const MockTunnelController = struct {
     set_environment_value_count: usize = 0,
     remove_environment_value_count: usize = 0,
     snapshot_block: ?*SnapshotBlock = null,
+    tun: TunStats = .{},
     last_settings_info: ?api.TunnelRemoteInfoWrapper = null,
     last_settings: ?LastTunnelSettings = null,
     reasserting: bool = false,
@@ -252,39 +252,124 @@ fn mockSetTunnelSettings(ptr: ?*anyopaque, info: api.TunnelRemoteInfoWrapper) ne
     self.last_settings_info = info;
     self.last_settings = snapshotTunnelSettings(info);
     if (self.set_tunnel_settings_error) |err| return err;
-    return createTun(std.testing.allocator);
+    return createTrackedTun(std.testing.allocator, &self.tun);
 }
 
-/// Settings-only tests use an explicit inert native capability on Windows.
-pub fn createTun(allocator: std.mem.Allocator) std.mem.Allocator.Error!*net.TunWrapper {
-    if (builtin.os.tag != .windows) return net.TunWrapper.create(allocator, null);
-    const Native = struct {
-        fn release(_: ?*anyopaque) callconv(.c) void {}
-        fn subscribe(_: ?*anyopaque, _: ffi.io.windows_receive, _: ?*anyopaque) callconv(.c) bool {
-            return true;
-        }
-        fn resumeReads(_: ?*anyopaque) callconv(.c) bool {
-            return true;
-        }
-        fn stop(_: ?*anyopaque) callconv(.c) void {}
-        fn write(_: ?*anyopaque, _: [*c]const u8, _: usize, _: [*c]const ffi.io.windows_address) callconv(.c) i32 {
-            return 0;
-        }
-        fn address(_: ?*anyopaque, _: [*c]ffi.io.windows_address) callconv(.c) bool {
-            return false;
-        }
-        var capability: ffi.io.windows_transport = .{
-            .context = null,
-            .release = release,
-            .subscribe = subscribe,
-            .@"resume" = resumeReads,
-            .stop = stop,
-            .write = write,
-            .local_address = address,
-            .unconnected = false,
-        };
+pub const TunStats = struct {
+    last_fd: ?net.FileDescriptor = null,
+    cleanups: usize = 0,
+
+    pub fn descriptor(self: *TunStats, allocator: std.mem.Allocator) !net.TunDescriptor {
+        const tun = try createTrackedTun(allocator, self);
+        errdefer tun.destroy();
+        return try tun.tunDescriptor();
+    }
+};
+
+/// Callback TUN backed by the platform mux wake descriptor.
+pub const MockTun = struct {
+    const c = ffi.io;
+    const Packet = struct {
+        bytes: [128]u8 = undefined,
+        length: usize = 0,
     };
-    return net.TunWrapper.create(allocator, @ptrCast(&Native.capability));
+    signal: c.pp_mux = null,
+    mutex: core.Mutex = .{},
+    owned: bool = false,
+    stats: ?*TunStats = null,
+    cleanups: usize = 0,
+    writes: usize = 0,
+    block_after: ?usize = null,
+    short_write: bool = false,
+    read_error: bool = false,
+    packets: [4]Packet = @splat(.{}),
+    head: usize = 0,
+    size: usize = 0,
+
+    pub fn descriptor(self: *MockTun) !net.TunDescriptor {
+        const tun = try self.wrap(std.testing.allocator);
+        errdefer tun.destroy();
+        return try tun.tunDescriptor();
+    }
+
+    pub fn wrap(self: *MockTun, allocator: std.mem.Allocator) error{ OutOfMemory, InvalidArgs }!*net.TunWrapper {
+        self.signal = c.pp_mux_create(1) orelse return error.OutOfMemory;
+        errdefer c.pp_mux_free(self.signal);
+        const wrapper = try net.TunWrapper.create(allocator, null);
+        errdefer wrapper.destroy();
+        wrapper.tun = c.pp_tun_wrap_callbacks(self, &.{
+            .read = read,
+            .write = write,
+            .close = close,
+            .watch = watch,
+        }) orelse return error.InvalidArgs;
+        return wrapper;
+    }
+
+    fn from(raw: ?*anyopaque) *MockTun {
+        return @ptrCast(@alignCast(raw.?));
+    }
+
+    fn close(raw: ?*anyopaque) callconv(.c) void {
+        const self = from(raw);
+        c.pp_mux_free(self.signal);
+        self.mutex.deinit();
+        self.cleanups += 1;
+        if (self.stats) |stats| stats.cleanups += 1;
+        if (self.owned) std.testing.allocator.destroy(self);
+    }
+
+    fn watch(raw: ?*anyopaque) callconv(.c) isize {
+        const fd = c.pp_mux_wake_descriptor(from(raw).signal);
+        return if (builtin.os.tag == .windows) @bitCast(@intFromPtr(fd)) else fd;
+    }
+
+    pub fn send(self: *MockTun, bytes: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.size == self.packets.len) return false;
+        const packet = &self.packets[(self.head + self.size) % self.packets.len];
+        @memcpy(packet.bytes[0..bytes.len], bytes);
+        packet.length = bytes.len;
+        self.size += 1;
+        return c.pp_mux_wake(self.signal);
+    }
+
+    fn read(raw: ?*anyopaque, bytes: [*c]u8, capacity: usize) callconv(.c) c_int {
+        const self = from(raw);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.read_error) return -1;
+        if (self.size == 0) return c.PartoutIOWouldBlock;
+        const packet = &self.packets[self.head];
+        if (packet.length > capacity) return -1;
+        @memcpy(bytes[0..packet.length], packet.bytes[0..packet.length]);
+        self.size -= 1;
+        self.head = (self.head + 1) % self.packets.len;
+        if (self.size == 0) _ = c.pp_mux_reset_wake(self.signal);
+        return @intCast(packet.length);
+    }
+
+    fn write(raw: ?*anyopaque, _: [*c]const u8, size: usize) callconv(.c) c_int {
+        const self = from(raw);
+        if (self.short_write) return 0;
+        if (self.writes == self.block_after) return c.PPIOErrorNoBufs;
+        self.writes += 1;
+        return @intCast(size);
+    }
+};
+
+pub fn createTun(allocator: std.mem.Allocator) error{ OutOfMemory, InvalidArgs }!*net.TunWrapper {
+    return createTrackedTun(allocator, null);
+}
+
+fn createTrackedTun(allocator: std.mem.Allocator, stats: ?*TunStats) error{ OutOfMemory, InvalidArgs }!*net.TunWrapper {
+    const tun = try std.testing.allocator.create(MockTun);
+    errdefer std.testing.allocator.destroy(tun);
+    tun.* = .{ .owned = true, .stats = stats };
+    const wrapper = try tun.wrap(allocator);
+    if (stats) |tracker| tracker.last_fd = wrapper.muxDescriptor();
+    return wrapper;
 }
 
 fn mockReportSnapshot(ptr: ?*anyopaque, snapshot: api.TunnelSnapshot) void {

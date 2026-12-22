@@ -1,36 +1,25 @@
 include(GNUInstallDirs)
 
+set(partout_install_sdk_export)
+set(partout_install_sdk_archive)
+if(partout_install_sdk)
+    set(partout_install_sdk_export EXPORT PartoutTargets)
+    set(partout_install_sdk_archive ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+endif()
+
 if(WIN32)
     set(PARTOUT_RUNTIME_INSTALL_DESTINATION "${CMAKE_INSTALL_BINDIR}")
 else()
     set(PARTOUT_RUNTIME_INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 endif()
 
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/partout.h"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-)
-if(TARGET partout-windows-backend)
-    install(TARGETS partout-windows-backend
-        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    if(PP_BUILD_LIBRARY)
-        install(FILES "$<TARGET_PDB_FILE:partout-windows-backend>"
-            DESTINATION "${CMAKE_INSTALL_BINDIR}"
-            CONFIGURATIONS Debug RelWithDebInfo OPTIONAL)
-    endif()
-endif()
-if(TARGET partout-bindings)
-    install(TARGETS partout-bindings ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cross/windows/include/partout_windows.h"
-        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-    )
-endif()
-
 if(PP_BUILD_LIBRARY)
-    install(TARGETS partout
+    set_target_properties(partout PROPERTIES EXPORT_NAME Core)
+    set_target_properties(partout-sdk PROPERTIES EXPORT_NAME Partout)
+    install(TARGETS partout partout-sdk ${partout_install_sdk_export}
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        ${partout_install_sdk_archive}
     )
 endif()
 if(PARTOUT_RUNTIME_LIBRARIES)
@@ -49,15 +38,52 @@ if(WIN32 AND PP_BUILD_LIBRARY)
     )
 endif()
 
-if(TARGET partout-posix-runtime)
-    install(TARGETS partout-posix-runtime ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-    install(FILES cross/posix/include/partout_posix.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+if(PP_BUILD_WINTUN AND PP_BUILD_LIBRARY)
+    install(FILES "${WINTUN_DIR}/wintun.dll" DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
-if(TARGET partout-models-impl)
-    if(NOT TARGET partout-models-interface)
-        install(TARGETS partout-models-impl ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-    endif()
-    install(DIRECTORY "${PARTOUT_MODELS_INCLUDE}/partout" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+# App installations need shared runtimes, but not the development SDK.
+if(NOT partout_install_sdk)
+    return()
+endif()
+
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/partout.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+if(TARGET partout-winrt-runtime)
+    install(DIRECTORY runtimes/windows/winrt/include/partout
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        FILES_MATCHING PATTERN "*.h")
+elseif(partout_platform_target)
+    install(FILES runtimes/include/partout/platform.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/partout")
+endif()
+
+if(partout_platform_target)
+    set_target_properties(${partout_platform_target} PROPERTIES EXPORT_NAME Platform)
+endif()
+if(partout_sdk_runtime_targets)
+    install(TARGETS ${partout_sdk_runtime_targets} EXPORT PartoutTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+endif()
+
+set_target_properties(partout-headers PROPERTIES EXPORT_NAME Headers)
+install(TARGETS partout-headers EXPORT PartoutTargets)
+set(PARTOUT_PACKAGE_CPP_RUNTIME OFF)
+if(TARGET partout-cpp-runtime)
+    set(PARTOUT_PACKAGE_CPP_RUNTIME ON)
+    set_target_properties(partout-models PROPERTIES EXPORT_NAME Models)
+    set_target_properties(partout-cpp-runtime PROPERTIES EXPORT_NAME CppRuntime)
+    install(TARGETS partout-models EXPORT PartoutTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    install(DIRECTORY "${PARTOUT_CPP_INCLUDE}/partout" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
         FILES_MATCHING PATTERN "*.h")
 endif()
+
+include(CMakePackageConfigHelpers)
+set(partout_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/partout")
+configure_package_config_file("${CMAKE_CURRENT_LIST_DIR}/PartoutConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/PartoutConfig.cmake"
+    INSTALL_DESTINATION "${partout_package_dir}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/PartoutConfig.cmake"
+    DESTINATION "${partout_package_dir}")
+install(EXPORT PartoutTargets NAMESPACE Partout::
+    DESTINATION "${partout_package_dir}")

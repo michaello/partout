@@ -6,11 +6,17 @@ const source = @import("source");
 const c = source.abi_helpers.partout_c;
 const io = source.ffi.io;
 const Platform = source.net_platform.Platform;
-extern "c" fn partout_tun_open(uuid: [*c]const u8) c.partout_tun;
+extern "c" fn partout_daemon_bindings_set_platform(bindings: *c.partout_daemon_bindings) bool;
 
 fn setDelegate(_: ?*anyopaque, _: [*c]const c.partout_controller_delegate) callconv(.c) void {}
-fn setTunnel(_: ?*anyopaque, uuid: [*c]const u8, _: [*c]const u8) callconv(.c) c.partout_tun {
-    if (comptime builtin.os.tag != .windows) return partout_tun_open(uuid);
+fn setTunnel(_: ?*anyopaque, uuid: [*c]const u8, json: [*c]const u8) callconv(.c) c.partout_tun {
+    if (comptime builtin.os.tag != .windows) {
+        var controller_bindings: c.partout_daemon_bindings = .{};
+        if (!partout_daemon_bindings_set_platform(&controller_bindings)) return null;
+        defer if (controller_bindings.release) |release| release(&controller_bindings);
+        const set_tunnel = controller_bindings.controller_functions.set_tunnel orelse return null;
+        return set_tunnel(controller_bindings.controller, uuid, json);
+    }
     return null;
 }
 fn report(_: ?*anyopaque, _: [*c]const u8) callconv(.c) void {}

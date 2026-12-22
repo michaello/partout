@@ -1,0 +1,112 @@
+# SPDX-FileCopyrightText: 2026 Davide De Rosa
+# SPDX-License-Identifier: GPL-3.0
+
+if(NOT PP_BUILD_LIBRARY)
+    return()
+endif()
+
+set_source_files_properties("${PARTOUT_ZIG_LIBRARY}" PROPERTIES GENERATED TRUE)
+add_library(partout SHARED "${PARTOUT_ZIG_LIBRARY}")
+if(MSVC)
+    # Visual Studio needs a compiled source to run the DLL linker.
+    set(partout_link_source "${CMAKE_CURRENT_BINARY_DIR}/PartoutLink.c")
+    file(CONFIGURE OUTPUT "${partout_link_source}"
+        CONTENT "typedef int PartoutLink;\n" @ONLY)
+    target_sources(partout PRIVATE "${partout_link_source}")
+endif()
+set_target_properties(partout PROPERTIES
+    LINKER_LANGUAGE C
+    LIBRARY_OUTPUT_DIRECTORY "${PP_BUILD_OUTPUT}/partout/lib/${PARTOUT_OUTPUT_CONFIG}$<0:>"
+    RUNTIME_OUTPUT_DIRECTORY "${PP_BUILD_OUTPUT}/partout/bin/${PARTOUT_OUTPUT_CONFIG}$<0:>"
+    ARCHIVE_OUTPUT_DIRECTORY "${PP_BUILD_OUTPUT}/partout/lib/${PARTOUT_OUTPUT_CONFIG}$<0:>"
+    LINK_DEPENDS "${PARTOUT_ZIG_LIBRARY}"
+)
+add_dependencies(partout partout-zig)
+add_library(Partout::Core ALIAS partout)
+# Preserve the existing consumer target while keeping the core independent.
+add_library(partout-sdk INTERFACE)
+add_library(Partout::Partout ALIAS partout-sdk)
+if(TARGET partout-cpp-runtime)
+    target_link_libraries(partout-sdk INTERFACE Partout::CppRuntime)
+else()
+    target_link_libraries(partout-sdk INTERFACE Partout::Core)
+endif()
+if(TARGET Partout::Platform)
+    target_link_libraries(partout-sdk INTERFACE Partout::Platform)
+endif()
+target_link_libraries(partout INTERFACE Partout::Headers)
+target_link_libraries(partout PRIVATE
+    "$<LINK_LIBRARY:WHOLE_ARCHIVE,${PARTOUT_ZIG_LIBRARY}>"
+    ${PARTOUT_CORE_LIBRARIES}
+)
+
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/partout.exports" partout_exports REGEX "^partout_")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/partout.exports)
+
+if(APPLE)
+    set(PP_BUILD_APPLE_INSTALL_NAME "@rpath/libpartout.dylib" CACHE STRING
+        "Install name for the Apple shared library"
+    )
+    set_target_properties(partout PROPERTIES NO_SONAME TRUE)
+    target_link_options(partout PRIVATE
+        "LINKER:-install_name,${PP_BUILD_APPLE_INSTALL_NAME}"
+        "LINKER:-compatibility_version,1.0.0" "LINKER:-current_version,1.0.0"
+        "LINKER:-dead_strip" "LINKER:-rpath,@loader_path"
+    )
+    target_link_libraries(partout PRIVATE "-framework CoreFoundation" "-framework Security")
+    set(partout_apple_exports ${partout_exports})
+    list(TRANSFORM partout_apple_exports PREPEND "_")
+    if(partout_apple_exports)
+        list(JOIN partout_apple_exports "\n" partout_apple_exports)
+        set(partout_apple_exports_file "${CMAKE_CURRENT_BINARY_DIR}/partout.exports")
+        file(CONFIGURE OUTPUT "${partout_apple_exports_file}"
+            CONTENT "@partout_apple_exports@\n" @ONLY)
+        target_link_options(partout PRIVATE
+            "LINKER:-exported_symbols_list,${partout_apple_exports_file}")
+        set_property(TARGET partout APPEND PROPERTY LINK_DEPENDS "${partout_apple_exports_file}")
+    else()
+        target_link_options(partout PRIVATE "LINKER:-no_exported_symbols")
+    endif()
+endif()
+
+if(WIN32)
+    # Match the DLL architecture to the configured native toolchain.
+    target_link_options(partout PRIVATE "LINKER:/MACHINE:${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+    set_target_properties(partout PROPERTIES
+        MSVC_RUNTIME_LIBRARY MultiThreadedDLL MSVC_RUNTIME_CHECKS "")
+    set_target_properties(partout PROPERTIES
+        PDB_OUTPUT_DIRECTORY "${PP_BUILD_OUTPUT}/partout/bin/${PARTOUT_OUTPUT_CONFIG}$<0:>"
+        WINDOWS_EXPORT_ALL_SYMBOLS OFF
+    )
+    foreach(symbol IN LISTS partout_exports)
+        target_link_options(partout PRIVATE "LINKER:/EXPORT:${symbol}")
+    endforeach()
+    target_link_libraries(partout PRIVATE bcrypt msvcrt ntdll ole32 pathcch ws2_32)
+elseif(NOT APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(partout PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
+    set_target_properties(partout PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+    target_link_options(partout PRIVATE "LINKER:-z,defs")
+    # Android exports only the Zig C ABI and JNI entry points.
+    if(ANDROID)
+        target_link_libraries(partout PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,partout-android-runtime>" android)
+        set(PARTOUT_JNI_PREFIX "Java_io_partout_")
+        list(APPEND partout_exports JNI_OnLoad "${PARTOUT_JNI_PREFIX}*")
+        set(partout_jni_check "${CMAKE_CURRENT_SOURCE_DIR}/runtimes/android/verify-jni.cmake")
+        set_property(TARGET partout APPEND PROPERTY LINK_DEPENDS "${partout_jni_check}")
+        add_custom_command(TARGET partout POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DLIBRARY=$<TARGET_FILE:partout>"
+                "-DJNI_PREFIX=${PARTOUT_JNI_PREFIX}"
+                -P "${partout_jni_check}"
+            COMMENT "Verifying Android JNI exports"
+            VERBATIM)
+    endif()
+    list(JOIN partout_exports "; " partout_elf_exports)
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/partout.map"
+        CONTENT "{ global: @partout_elf_exports@; local: *; };\n" @ONLY
+    )
+    target_link_options(partout PRIVATE
+        "LINKER:--version-script,${CMAKE_CURRENT_BINARY_DIR}/partout.map"
+    )
+    set_property(TARGET partout APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/partout.map")
+endif()

@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: GPL-3.0
 
 const std = @import("std");
+const partout_c = @import("partout_c");
 const source = @import("source");
 
 const api = source.core.api;
+
 const logging = source.core_logging;
 const push = source.openvpn_internal.push;
 
@@ -13,7 +15,7 @@ const CapturingLogger = struct {
     var message: [512]u8 = undefined;
     var message_len: usize = 0;
 
-    fn log(_: ?*anyopaque, _: c_int, raw_message: [*:0]const u8) callconv(.c) void {
+    fn log(_: ?*anyopaque, _: c_int, _: ?*const partout_c.partout_log_context, raw_message: [*:0]const u8) callconv(.c) void {
         const value = std.mem.span(raw_message);
         message_len = @min(value.len, message.len);
         @memcpy(message[0..message_len], value[0..message_len]);
@@ -238,7 +240,7 @@ test "writef formats PUSH_REPLY according to the private logging policy" {
         "PUSH_REPLY,ping 10,auth-token somethingsecret,cipher AES-256-GCM",
     )).?;
     defer reply.deinit(allocator);
-    logging.init(true, CapturingLogger.log, null);
+    logging.init(logging.default_options, true, CapturingLogger.log, null);
     defer logging.deinit();
 
     logging.writef(.info, "{s}", .{reply});
@@ -248,7 +250,7 @@ test "writef formats PUSH_REPLY according to the private logging policy" {
         CapturingLogger.lastMessage(),
     );
 
-    logging.init(false, CapturingLogger.log, null);
+    logging.init(logging.default_options, false, CapturingLogger.log, null);
     logging.writef(.info, "{s}", .{reply});
     try std.testing.expectEqualStrings(
         "<redacted>",

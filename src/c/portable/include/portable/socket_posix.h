@@ -31,7 +31,7 @@ static inline void local_print_error(const char *msg) {
 }
 
 static inline bool local_platform_init(void) {
-    return true;
+    return pp_io_init() == 0;
 }
 
 static inline pp_socket_fd local_invalid_fd(void) {
@@ -113,3 +113,20 @@ int pp_socket_set_nonblocking(pp_socket_fd fd) {
     return ret;
 }
 
+bool pp_socket_set_event_mask(pp_socket sock, bool read, bool write) {
+    if (!local_is_valid_socket(sock)) {
+        local_set_not_socket_error();
+        return false;
+    }
+    (void)read;
+    (void)write;
+    return true;
+}
+
+bool pp_socket_reset_events(pp_socket sock) {
+    if (!local_is_valid_socket(sock)) {
+        local_set_not_socket_error();
+        return false;
+    }
+    return true;
+}

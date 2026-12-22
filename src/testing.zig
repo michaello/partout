@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: GPL-3.0
 
-const builtin = @import("builtin");
 const openvpn_auth = @import("openvpn/internal/auth.zig");
 const openvpn_configuration = @import("openvpn/internal/configuration.zig");
 const openvpn_constants = @import("openvpn/internal/constants.zig");
@@ -21,14 +20,11 @@ const openvpn_session_context = @import("openvpn/internal/session_context.zig");
 const openvpn_session_negotiator = @import("openvpn/internal/session_negotiator.zig");
 const openvpn_settings = @import("openvpn/internal/settings.zig");
 const openvpn_tls = @import("openvpn/internal/tls.zig");
-const wireguard_passive_io = @import("wireguard/internal/passive_io.zig");
 const wireguard_adapter = @import("wireguard/internal/adapter.zig");
 const wireguard_backend = @import("wireguard/internal/backend.zig");
 const wireguard_resolver = @import("wireguard/internal/resolver.zig");
 const wireguard_tunnel_info = @import("wireguard/internal/tunnel_info.zig");
 const wireguard_uapi = @import("wireguard/internal/uapi.zig");
-const looper_posix_module = @import("net/looper_posix.zig");
-const io_posix_module = @import("net/io_posix.zig");
 const openvpn_connection_module = @import("openvpn/connection.zig");
 const openvpn_exports_module = @import("openvpn/exports.zig");
 const openvpn_parser_module = @import("openvpn/parser.zig");
@@ -54,15 +50,12 @@ pub const net_connection = @import("net/connection.zig");
 pub const net_connection_worker = @import("net/connection_worker.zig");
 pub const net_daemon = @import("net/daemon.zig");
 pub const net_daemon_helpers = @import("net/daemon_helpers.zig");
-pub const net_io_common = @import("net/io_common.zig");
 pub const net_io = @import("net/io.zig");
-pub const net_io_posix = if (builtin.os.tag == .windows) struct {} else io_posix_module;
-pub const net_looper_posix = if (builtin.os.tag == .windows) struct {} else looper_posix_module;
 pub const net_looper = @import("net/looper.zig");
+pub const net_looper_helpers = @import("net/looper_helpers.zig");
 pub const net_sandbox = @import("net/sandbox.zig");
 pub const net_platform = @import("net/platform.zig");
 pub const net_resolver = @import("net/resolver.zig");
-pub const windows_enabled = build_options.windows;
 pub const openvpn_enabled = build_options.openvpn;
 pub const openvpn_connection = if (openvpn_enabled) openvpn_connection_module else struct {};
 pub const openvpn_exports = if (openvpn_enabled) openvpn_exports_module else struct {};
@@ -95,7 +88,6 @@ pub const wireguard_exports = if (wireguard_enabled) wireguard_exports_module el
 pub const wireguard_parser = if (wireguard_enabled) wireguard_parser_module else struct {};
 pub const wireguard_serializer = if (wireguard_enabled) wireguard_serializer_module else struct {};
 pub const wireguard_internal = if (wireguard_enabled) struct {
-    pub const passive_io = wireguard_passive_io;
     pub const adapter = wireguard_adapter;
     pub const backend = wireguard_backend;
     pub const resolver = wireguard_resolver;

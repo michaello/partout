@@ -203,6 +203,7 @@ const OpenVPNConnection = struct {
         return .{
             .ptr = self,
             .vtable = &openvpn_connection_vtable,
+            .daemon_io = openvpn_io,
         };
     }
 
@@ -335,9 +336,9 @@ const OpenVPNConnection = struct {
             remote_endpoint.type.raw(),
             remote_endpoint.address.port,
         });
-        log.write(.notice, "Local options:");
+        log.write(.info, "Local options:");
         openvpn_log.logConfiguration(&self.configuration, true);
-        log.write(.notice, "Remote options:");
+        log.write(.info, "Remote options:");
         openvpn_log.logConfiguration(remote_options, false);
         self.reportServerConfiguration(remote_options);
 
@@ -543,13 +544,17 @@ fn destroy(ptr: *anyopaque) void {
 
 // MARK: - Vtables
 
+const openvpn_io = net.Connection.DaemonIO{ .looper = .{
+    .refresh = .restart,
+    .submit_packets = submitPackets,
+    .io_failed = ioFailed,
+} };
+
 const openvpn_connection_vtable = net.Connection.VTable{
     .endpoints = allEndpoints,
     .start = start,
     .shutdown = shutdown,
     .stop = stop,
-    .submit_packets = submitPackets,
-    .io_failed = ioFailed,
     .network_change = networkChange,
     .better_path = betterPath,
     .destroy = destroy,

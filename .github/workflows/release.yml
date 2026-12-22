@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 env:
-  PREBUILTS_VERSION: "0.7.1"
+  PREBUILTS_VERSION: "0.9.0"
 
 jobs:
   publish_release:
@@ -42,7 +42,7 @@ jobs:
             src/version.zig)
           swift_version=$(sed -nE \
             's/^[[:space:]]*public static let version = "([0-9A-Za-z.+-]+)"$/\1/p' \
-            cross/apple/Sources/PartoutCore/Version.swift)
+            runtimes/apple/Sources/PartoutCore/Version.swift)
 
           test -n "$zig_version"
           test "$zig_version" = "$swift_version"
@@ -62,7 +62,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: 1.24
+          go-version: '1.25'
           cache-dependency-path: src/**/go.sum
 
       - name: Build XCFramework

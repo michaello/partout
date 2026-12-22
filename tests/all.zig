@@ -23,10 +23,7 @@ const test_net_connection = @import("net/connection.zig");
 const test_net_daemon = @import("net/daemon.zig");
 const test_net_loop_worker = @import("net/loop_worker.zig");
 const test_net_io = @import("net/io.zig");
-const test_net_io_common = @import("net/io_common.zig");
-const test_net_io_posix = @import("net/io_posix.zig");
 const test_net_socket_datagram = @import("net/socket_datagram.zig");
-const test_net_looper_posix = @import("net/looper_posix.zig");
 const test_net_looper = @import("net/looper.zig");
 const test_net_looper_io = @import("net/looper_io.zig");
 const test_net_looper_helpers = @import("net/looper_helpers.zig");
@@ -57,7 +54,6 @@ const test_openvpn_internal_tls = @import("openvpn/internal/tls.zig");
 const test_openvpn_parser = @import("openvpn/parser.zig");
 const test_openvpn_serializer = @import("openvpn/serializer.zig");
 const test_wireguard_connection = @import("wireguard/connection.zig");
-const test_wireguard_passive_io = @import("wireguard/passive_io.zig");
 const test_wireguard_exports = @import("wireguard/exports.zig");
 const test_wireguard_parser = @import("wireguard/parser.zig");
 const test_wireguard_serializer = @import("wireguard/serializer.zig");
@@ -89,10 +85,7 @@ comptime {
     _ = test_net_daemon;
     _ = test_net_loop_worker;
     _ = test_net_io;
-    _ = test_net_io_common;
     if (builtin.os.tag != .windows) {
-        _ = test_net_io_posix;
-        _ = test_net_looper_posix;
         _ = test_net_socket_datagram;
     }
     _ = test_net_looper;
@@ -128,7 +121,6 @@ comptime {
     }
     if (source.wireguard_enabled) {
         _ = test_wireguard_connection;
-        _ = test_wireguard_passive_io;
         _ = test_wireguard_exports;
         _ = test_wireguard_parser;
         _ = test_wireguard_serializer;

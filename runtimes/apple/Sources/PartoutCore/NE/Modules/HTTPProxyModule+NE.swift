@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: 2026 Davide De Rosa
+//
+// SPDX-License-Identifier: GPL-3.0
+
+import NetworkExtension
+
+extension HTTPProxyModule: NESettingsApplying {
+    public func apply(_ ctx: LogContext, to settings: inout NEPacketTunnelNetworkSettings) {
+        let proxySettings = NEProxySettings()
+
+        proxy.map {
+            proxySettings.httpEnabled = true
+            proxySettings.httpServer = $0.neProxy
+            pp_log(ctx, .info, "\t\tHTTP server: \($0.asSensitive())")
+        }
+        secureProxy.map {
+            proxySettings.httpsEnabled = true
+            proxySettings.httpsServer = $0.neProxy
+            pp_log(ctx, .info, "\t\tHTTPS server: \($0.asSensitive())")
+        }
+        pacURL.map {
+            proxySettings.autoProxyConfigurationEnabled = true
+            proxySettings.proxyAutoConfigurationURL = $0
+            pp_log(ctx, .info, "\t\tPAC URL: \($0.absoluteString.asSensitive())")
+        }
+        proxySettings.exceptionList = bypassDomains.map(\.rawValue)
+        pp_log(ctx, .info, "\t\tBypass domains: \(bypassDomains.map { $0.asSensitive() })")
+
+        settings.proxySettings = proxySettings
+    }
+}
+
+private extension Endpoint {
+    var neProxy: NEProxyServer {
+        NEProxyServer(address: address.rawValue, port: Int(port))
+    }
+}
