@@ -268,7 +268,7 @@ struct NETunnelStrategyProtectionTests {
             isOnDemandEnabled: true
         )])
         let (source, continuation) = AsyncStream.makeStream(of: ProfilesEvent.self)
-        let strategy = NETunnelStrategy(.global, bundleIdentifier: bundleIdentifier,
+        let strategy = NETunnelStrategy(bundleIdentifier: bundleIdentifier,
             source: source, coder: protocolCoder, preferences: store.preferences,
             protection: { .requireVPN }, fingerprint: { $0.name })
         try await strategy.prepare(purge: false)
@@ -458,7 +458,6 @@ struct NETunnelStrategyProtectionTests {
             protection: { .requireVPN }
         )
         let strategy = NETunnelStrategy(
-            .global,
             bundleIdentifier: bundleIdentifier,
             source: AsyncStream { $0.finish() },
             coder: coder,
@@ -602,7 +601,6 @@ struct NETunnelStrategyProtectionTests {
         )])
         let (source, continuation) = AsyncStream.makeStream(of: ProfilesEvent.self)
         let strategy = NETunnelStrategy(
-            .global,
             bundleIdentifier: bundleIdentifier,
             source: source,
             coder: protocolCoder,
