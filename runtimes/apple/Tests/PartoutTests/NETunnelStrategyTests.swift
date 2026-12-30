@@ -121,6 +121,24 @@ struct NETunnelStrategyContractTests {
         #expect(await store.actions == [.loadAll])
     }
 
+#if os(macOS)
+    @Test
+    func refreshRebindsAfterLoginWithoutStartingOrSaving() async throws {
+        let profile = try Profile.Builder(name: "Login").build()
+        let manager = makeManager(profileId: profile.id, fingerprint: profile.name, status: .connected)
+        manager.isEnabled = true
+        let store = MockTunnelPreferences(managers: [manager], loadAllFailures: 1)
+        let strategy = try await makePreparedStrategy(profile: profile, store: store)
+        try await strategy.refreshManagers()
+        var iterator = strategy.didUpdateActiveProfiles.makeAsyncIterator()
+        let snapshot = try #require(await iterator.next()?[profile.id])
+        #expect(snapshot.status == .active)
+        #expect(snapshot.isEnabled)
+        #expect(await store.actions == [.loadAll, .loadAll])
+        #expect((manager.connection as? TestVPNConnection)?.startCount == 0)
+    }
+#endif
+
     @Test
     func activeProfilesStartsEmpty() async throws {
         let strategy = makeStrategy(preferences: MockTunnelPreferences().preferences)

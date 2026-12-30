@@ -32,6 +32,11 @@ public actor NETunnelStrategy {
 
     private var mutationTail: Task<Void, Never>?
 
+#if os(macOS)
+    private var refreshTask: Task<Void, Never>?
+    private var sourceIDs = Set<Profile.ID>()
+#endif
+
     private var didLoadManagers = false
 
     public init(
@@ -79,6 +84,9 @@ public actor NETunnelStrategy {
     }
 
     deinit {
+#if os(macOS)
+        refreshTask?.cancel()
+#endif
         sourceTask?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
@@ -91,6 +99,11 @@ extension NETunnelStrategy: TunnelObservableStrategy {
         guard sourceTask == nil else {
             return
         }
+#if os(macOS)
+        for name in [Notification.Name.NEVPNConfigurationChange, Notification.Name("NSApplicationDidBecomeActiveNotification")] {
+            NotificationCenter.default.addObserver(self, selector: #selector(onConfigurationChange), name: name, object: nil)
+        }
+#endif
         let source = self.source
         sourceTask = Task { [weak self] in
             for await event in source {
@@ -460,6 +473,9 @@ private extension NETunnelStrategy {
 
     func performSourceSnapshot(_ profiles: [Profile]) async {
         pp_log(ctx, .debug, "Reconcile source snapshot: \(profiles.map(\.id))")
+#if os(macOS)
+        sourceIDs = Set(profiles.map(\.id))
+#endif
         var managers: [Profile.ID: NETunnelProviderManager]
         do {
             managers = try await reloadAllManagers()
@@ -517,6 +533,9 @@ private extension NETunnelStrategy {
     func performSourceChange(_ change: ProfilesEvent.Change) async {
         switch change {
         case .upsert(let profile):
+#if os(macOS)
+            sourceIDs.insert(profile.id)
+#endif
             pp_log(ctx, .info, "Source upsert: \(profile.id)")
             do {
                 try await performSave(
@@ -528,6 +547,9 @@ private extension NETunnelStrategy {
                 pp_log(ctx, .error, "Unable to save profile \(profile.id): \(error)")
             }
         case .remove(let profileId):
+#if os(macOS)
+            sourceIDs.remove(profileId)
+#endif
             pp_log(ctx, .info, "Source remove: \(profileId)")
             do {
                 try await performRemove(profileId: profileId)
@@ -539,6 +561,46 @@ private extension NETunnelStrategy {
 }
 
 // MARK: - Notifications
+
+#if os(macOS)
+extension NETunnelStrategy {
+    @objc private nonisolated func onConfigurationChange(_ notification: Notification) {
+        Task { [weak self] in await self?.scheduleRefresh() }
+    }
+
+    private func scheduleRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+                try await self?.refreshManagers()
+            } catch is CancellationError {
+                return
+            } catch {
+                if let self { pp_log(self.ctx, .error, "Unable to refresh tunnel managers: \(error)") }
+            }
+        }
+    }
+
+    // A login or configuration change can invalidate the original manager.
+    // Rebind to the saved instance without installing or starting a tunnel.
+    func refreshManagers() async throws {
+        try await withMutation { strategy in
+            let managers = try await strategy.reloadAllManagers(removeMalformed: false)
+            try Task.checkCancellation()
+            let known = strategy.sourceIDs.union(strategy.allManagers.keys)
+            // Do not drop protected managers on a transient ownership lookup failure.
+            for (id, manager) in strategy.allManagers where managers[id] == nil {
+                if try strategy.isProtected(manager) { throw ProtectionError.savedConfigurationDoesNotMeetPolicy }
+            }
+            strategy.allManagers = try managers.filter {
+                if known.contains($0.key) { return true }
+                return try strategy.isProtected($0.value)
+            }
+        }
+    }
+}
+#endif
 
 private extension NETunnelStrategy {
     @objc
@@ -732,7 +794,7 @@ private extension NETunnelStrategy {
         managerSnapshotsSubject.send(snapshots)
     }
 
-    func reloadAllManagers() async throws -> [Profile.ID: NETunnelProviderManager] {
+    func reloadAllManagers(removeMalformed: Bool = true) async throws -> [Profile.ID: NETunnelProviderManager] {
         let loadedManagers = try await preferences.loadAll()
         pp_log(ctx, .debug, "All managers (\(loadedManagers.count)): \(loadedManagers.compactMap(\.localizedDescription))")
         var managers: [Profile.ID: NETunnelProviderManager] = [:]
@@ -752,7 +814,7 @@ private extension NETunnelStrategy {
                       (try? NETunnelProtection(protocolConfiguration: proto)) == .disabled else {
                     throw ProtectionError.savedConfigurationDoesNotMeetPolicy
                 }
-                try await preferences.remove(manager)
+                if removeMalformed { try await preferences.remove(manager) }
                 continue
             }
             guard coder.owns(proto, for: profileId) else {
@@ -785,6 +847,9 @@ private extension NETunnelStrategy {
         guard manager === allManagers[profileId] else { return }
 
         if snapshot.isInvalid {
+#if os(macOS)
+            scheduleRefresh()
+#endif
             allManagers.removeValue(forKey: profileId)
         } else {
             publishManagerSnapshots(overriding: snapshot)
