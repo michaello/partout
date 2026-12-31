@@ -10,6 +10,35 @@ import Foundation
 import Testing
 
 struct NETunnelStrategyContractTests {
+#if os(macOS)
+    @Test(arguments: ["ready", "manualOff", "disabled", "conditional", "stale", "connecting", "other", "missing"])
+    func guardedLoginStartsOnlySavedUnconditionalOnDemand(_ scenario: String) async throws {
+        let profile = try makeOnDemandProfile(isActive: true)
+        let store = MockTunnelPreferences(managers: try loginManagers(profile, scenario))
+        let strategy = makeStrategy(preferences: store.preferences)
+        try await strategy.maintainOnDemand(profile, connected: false, recoveryMessage: Data())
+        let starts = await store.startCount
+        #expect(starts == (scenario == "ready" ? 1 : 0), "scenario \(scenario)")
+        #expect(await store.actions == [.loadAll])
+    }
+
+    private func loginManagers(_ profile: Profile, _ scenario: String) throws -> [NETunnelProviderManager] {
+        let manager = makeManager(profileId: profile.id, fingerprint: scenario == "stale" ? "old" : profile.name,
+                                  status: scenario == "connecting" ? .connecting : .disconnected,
+                                  isOnDemandEnabled: scenario != "manualOff")
+        manager.isEnabled = scenario != "disabled"
+        let rule = NEOnDemandRuleConnect()
+        if scenario == "conditional" { rule.interfaceTypeMatch = .wiFi }
+        manager.onDemandRules = [rule]
+        var managers = scenario == "missing" ? [] : [manager]
+        if scenario == "other" {
+            let other = try Profile.Builder(name: "Other").build()
+            managers.append(makeManager(profileId: other.id, fingerprint: other.name, status: .connected))
+        }
+        return managers
+    }
+#endif
+
     @Test
     func teardownReadsTerminalStateWithoutNotification() async throws {
         try await waitForDisconnection(timeout: .zero) { .invalid }
@@ -948,6 +977,10 @@ private enum PreferenceAction: Equatable, Sendable {
 }
 
 private actor MockTunnelPreferences {
+    var startCount: Int {
+        managers.compactMap { ($0.connection as? TestVPNConnection)?.startCount }.reduce(0, +)
+    }
+
     private let managers: [NETunnelProviderManager]
     private let isEnabledOnLoad: Bool?
     private let protectionMarkerOnLoad: String?

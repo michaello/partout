@@ -564,6 +564,52 @@ private extension NETunnelStrategy {
 
 #if os(macOS)
 extension NETunnelStrategy {
+    // Called only while the app has verified its independent packet filter.
+    // Never reinstall a manager, turn on a disabled rule or switch servers here.
+    public func maintainOnDemand(_ profile: Profile, connected: Bool, recoveryMessage: Data) async throws {
+        guard !profile.isInteractive else { return }
+        try await withMutation { strategy in
+            let policy = try strategy.protection()
+            let managers: [Profile.ID: NETunnelProviderManager]
+            if connected {
+                managers = strategy.allManagers
+            } else {
+                // Launch Services may only register the tunnel after login.
+                managers = try await strategy.reloadAllManagers(removeMalformed: false)
+                try Task.checkCancellation()
+                try strategy.requireUnchangedProtection(policy)
+            }
+            guard let manager = managers[profile.id],
+                  manager.isEnabled, manager.isOnDemandEnabled,
+                  let fingerprint = strategy.configurationFingerprint(profile, protection: policy),
+                  manager.fingerprint == fingerprint,
+                  let rules = manager.onDemandRules, rules.count == 1,
+                  let rule = rules.first as? NEOnDemandRuleConnect,
+                  rule.interfaceTypeMatch == .any,
+                  rule.ssidMatch == nil, rule.dnsServerAddressMatch == nil,
+                  rule.dnsSearchDomainMatch == nil, rule.probeURL == nil else { return }
+            try policy.validate(profile)
+            if policy == .requireVPN {
+                try strategy.validateProtectedManager(manager)
+            } else if try strategy.isProtected(manager) {
+                return
+            }
+            for (id, other) in managers where id != profile.id {
+                guard other.connection.status.asTunnelStatus == .inactive,
+                      !other.isOnDemandEnabled, try !strategy.isProtected(other) else { return }
+            }
+            if connected {
+                guard manager.connection.status == .connected,
+                      let session = manager.connection as? NETunnelProviderSession else { return }
+                try session.sendProviderMessage(recoveryMessage, responseHandler: nil)
+            } else {
+                strategy.allManagers[profile.id] = manager
+                guard manager.connection.status == .disconnected else { return }
+                try manager.connection.startVPNTunnel(options: nil)
+            }
+        }
+    }
+
     @objc private nonisolated func onConfigurationChange(_ notification: Notification) {
         Task { [weak self] in await self?.scheduleRefresh() }
     }
