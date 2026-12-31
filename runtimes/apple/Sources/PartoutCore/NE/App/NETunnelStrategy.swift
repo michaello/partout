@@ -613,9 +613,8 @@ private extension NETunnelStrategy {
         }
 //        pp_log(ctx, .debug, "NEVPNStatusDidChange: \(notification)")
         pp_log(ctx, .debug, "NEVPNStatus(\(profileId)) -> \(connection.status.rawValue)")
-        let snapshot = NETunnelManagerSnapshot(manager: manager, profileId: profileId)
         Task { [weak self] in
-            await self?.updateCurrentManagersIfNeeded(with: manager, snapshot: snapshot)
+            await self?.updateCurrentManagersIfNeeded(with: manager, profileId: profileId)
         }
     }
 }
@@ -710,7 +709,8 @@ private extension NETunnelStrategy {
             throw ProtectionError.disconnectRequiresDisablingProtection
         }
         manager.connection.stopVPNTunnel()
-        await manager.connection.waitForDisconnection()
+        let connection = manager.connection
+        try await waitForDisconnection { connection.status }
     }
 
     func disconnectCurrentManagers() async throws {
@@ -786,12 +786,8 @@ private extension NETunnelStrategy {
         return mappedStream.removeDuplicates()
     }
 
-    func publishManagerSnapshots(overriding override: NETunnelManagerSnapshot? = nil) {
-        var snapshots = allManagers.compactMapValues(\.managerSnapshot)
-        if let override {
-            snapshots[override.snapshot.id] = override
-        }
-        managerSnapshotsSubject.send(snapshots)
+    func publishManagerSnapshots() {
+        managerSnapshotsSubject.send(allManagers.compactMapValues(\.managerSnapshot))
     }
 
     func reloadAllManagers(removeMalformed: Bool = true) async throws -> [Profile.ID: NETunnelProviderManager] {
@@ -838,21 +834,20 @@ private extension NETunnelStrategy {
 
     func updateCurrentManagersIfNeeded(
         with manager: NETunnelProviderManager,
-        snapshot: NETunnelManagerSnapshot
+        profileId: Profile.ID
     ) {
-        let profileId = snapshot.snapshot.id
 
         // IMPORTANT: It must be a tracked manager. We might receive notifications
         // from a manager with the same profile ID but owned by a different user.
         guard manager === allManagers[profileId] else { return }
 
-        if snapshot.isInvalid {
+        if manager.connection.status == .invalid {
 #if os(macOS)
             scheduleRefresh()
 #endif
             allManagers.removeValue(forKey: profileId)
         } else {
-            publishManagerSnapshots(overriding: snapshot)
+            publishManagerSnapshots()
         }
     }
 
@@ -949,20 +944,17 @@ private extension NETunnelProviderManager {
 
 // MARK: - Helpers
 
-private extension NEVPNConnection {
-    func waitForDisconnection() async {
-        if status == .disconnected {
-            return
+// Poll only during teardown. A terminal notification may precede the stop call's return.
+func waitForDisconnection(timeout: Duration = .seconds(15), status: () -> NEVPNStatus) async throws {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while true {
+        try Task.checkCancellation()
+        switch status() {
+        case .invalid, .disconnected: return
+        default: break
         }
-        for await notification in NotificationCenter.default.notifications(named: .NEVPNStatusDidChange) {
-            guard let connection = notification.object as? NETunnelProviderSession,
-                  connection === self else {
-                continue
-            }
-            if [.disconnected, .invalid].contains(connection.status) {
-                return
-            }
-        }
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+        try await Task.sleep(for: .milliseconds(50))
     }
 }
 

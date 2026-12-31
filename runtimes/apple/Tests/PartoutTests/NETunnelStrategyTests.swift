@@ -11,6 +11,15 @@ import Testing
 
 struct NETunnelStrategyContractTests {
     @Test
+    func teardownReadsTerminalStateWithoutNotification() async throws {
+        try await waitForDisconnection(timeout: .zero) { .invalid }
+        try await waitForDisconnection(timeout: .zero) { .disconnected }
+        await #expect(throws: URLError.self) {
+            try await waitForDisconnection(timeout: .zero) { .disconnecting }
+        }
+    }
+
+    @Test
     func saveConfiguresAndPersistsManager() async throws {
         let store = MockTunnelPreferences(isEnabledOnLoad: false)
         let profile = try Profile.Builder(name: "My profile").build()
